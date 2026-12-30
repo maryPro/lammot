@@ -18,12 +18,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # Persistent yt-dlp cache: the preprocessed player analysis is reused
     # across tracks; app/resolver.py prunes old player versions.
     YTDLP_CACHE_DIR=/data/cache \
-    # Cap each Deno JSC solver: yt-dlp starts one Deno per JavaScript
-    # challenge and up to three may run at once.  Without the cap a single
-    # solver peaks around 340 MB, and three plus Python exceed the Railway
-    # 1 GB limit.  128 MB is too low (V8 aborts with "Last few GCs" and
-    # yt-dlp loses n/sig formats); 160 MB completes challenges reliably.
-    DENO_V8_FLAGS=--max-old-space-size=160,--max-semi-space-size=1
+    # Cap each Deno JSC solver.  The preprocessed player cache (enabled in
+    # app/resolver.py) is much heavier than a plain n/sig challenge: 160 MB
+    # aborts with "JavaScript out of memory" and leaves the cache empty, so
+    # every resolve pays the full EJS analysis.  384 MB completes the player
+    # preprocessing; keep extraction concurrency at 2 or less on a 1-2 GB
+    # host (two solvers plus Python fit in about 1.4 GB).
+    DENO_V8_FLAGS=--max-old-space-size=384,--max-semi-space-size=4
 
 WORKDIR /app
 
