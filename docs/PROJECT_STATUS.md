@@ -90,7 +90,7 @@ Maintained by: Project Manager / Architect
 
 | Date | Change | Commit / PR |
 |---|---|---|
-| 2026-12-30 | VPS resolver defaults: 384 MB Deno heap, two extraction workers, and documented cookies/canary; fixes the player-cache OOM and 10-12 s waits | `fix/deno-cache-defaults` (PR #TBD) |
+| 2026-12-30 | VPS resolver defaults: 384 MB Deno heap, two extraction workers, and documented cookies/canary; fixes the player-cache OOM and 10-12 s waits | `fix/deno-cache-defaults` (PR #58) |
 | 2026-11-22 | Artist page swipe/chevron close, Up next remove alignment, and artist links in Favorites/playlists (`fix-bugs-artist` worktree) | `dfc59ac` (#56) |
 | 2026-11-21 | Player duration, artist-link underline, and search hearts (`fix-2-artist` worktree) | `9d7a776` (#55) |
 | 2026-11-21 | Track row alignment, artist page header/duration/heart fix (`fix-artist` worktree) | `be275d9` (#54) |
