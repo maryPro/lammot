@@ -1,6 +1,6 @@
 # Lammot — музыкальный плеер в Telegram
 
-Telegram Mini App: поиск музыки на YouTube Music, бесконечное радио, избранное, плейлисты со ссылками для друзей, светлая и тёмная темы, 15 акцентных цветов, свои обои. Бэкенд на FastAPI + SQLite, фронтенд на чистом HTML/CSS/JS, деплой на Railway через Docker.
+Telegram Mini App: поиск музыки на YouTube Music, бесконечное радио, избранное, плейлисты со ссылками для друзей, светлая и тёмная темы, 15 акцентных цветов, свои обои. Бэкенд на FastAPI + SQLite, фронтенд на чистом HTML/CSS/JS, деплой на своём VPS через Docker Compose.
 
 Как всё устроено внутри — в [ARCHITECTURE.md](ARCHITECTURE.md), дизайн — в [UI_SPEC.md](UI_SPEC.md).
 
@@ -24,9 +24,9 @@ brew install python@3.12 deno ngrok
 2. Введи имя (например, `Lammot`) и username, который заканчивается на `bot` (например, `lammot_music_bot`).
 3. BotFather пришлёт токен вида `1234567890:AA...`.
 
-**Токен — это пароль от бота.** Он хранится только в `.env` (локально) или в Variables на Railway. Никогда не коммить его и не вставляй в чаты. Если токен утёк, отправь BotFather `/revoke` и обнови его везде.
+**Токен — это пароль от бота.** Он хранится только в `.env` (локально) или в `/opt/lammot/.env` на сервере. Никогда не коммить его и не вставляй в чаты. Если токен утёк, отправь BotFather `/revoke` и обнови его везде.
 
-Совет: заведи **двух ботов** — тестового для локальной разработки и основного для Railway. У бота может быть только один вебхук, и тот, кто запустился последним, «перехватывает» бота.
+Совет: заведи **двух ботов** — тестового для локальной разработки и основного для сервера. У бота может быть только один вебхук, и тот, кто запустился последним, «перехватывает» бота.
 
 ---
 
@@ -84,18 +84,28 @@ pytest -m integration -v
 
 ---
 
-## 4. Деплой на Railway
+## 4. Деплой на VPS
 
-Названия кнопок в интерфейсе Railway иногда меняются. Если что-то называется иначе, ищи по смыслу.
+Прод — это VPS **nano G11s** (Ubuntu 24.04, 2 vCPU, 2 ГБ RAM): Docker Compose
+поднимает `app` + `caddy`, Caddy выпускает Let's Encrypt и проксирует
+стриминг на `app:8000`. Код и данные лежат в `/opt/lammot`, музыкальная база
+и cookies — в `/opt/lammot/data`, снаружи открыты только 22, 80 и 443.
 
-1. Зайди на **railway.com** через GitHub → **New Project** → **Deploy from GitHub repo** → выбери `maryPro/lammot`. Railway найдёт `Dockerfile` и `railway.json` и начнёт сборку.
-2. Открой сервис → **Settings → Networking → Generate Domain**. Получится адрес вида `https://lammot-production.up.railway.app`.
-3. **Variables** — добавь переменные:
+1. **DNS:** A-запись домена на IP сервера (сейчас `lammot.duckdns.org`).
+2. **Код на сервере:**
+
+   ```bash
+   git clone https://github.com/maryPro/lammot.git /opt/lammot
+   cd /opt/lammot
+   ```
+
+3. **`/opt/lammot/.env`** (права `chmod 600`, в git не попадает):
 
    | Переменная | Значение |
    |---|---|
    | `BOT_TOKEN` | токен основного бота |
-   | `PUBLIC_URL` | `https://<твой-домен>.up.railway.app` (без `/` в конце) |
+   | `DOMAIN` | `lammot.duckdns.org` (без `https://`) |
+   | `PUBLIC_URL` | `https://lammot.duckdns.org` (без `/` в конце) |
    | `DATABASE_PATH` | `/data/lammot.db` |
 
    Опционально, если YouTube просит подтвердить, что сервер не бот:
@@ -103,15 +113,30 @@ pytest -m integration -v
    `YTDLP_RESERVE_COOKIES_FILE=/data/cookies-reserve.txt`,
    `YTDLP_CACHE_DIR=/data/cache`, `OWNER_TG_ID=<твой Telegram id>`,
    `CANARY_VIDEO_IDS=<2–3 стабильных video_id через запятую>`.
+   Лимит памяти приложения — `APP_MEM_LIMIT` (по умолчанию `1400m`).
    Полный список — в `.env.example`.
 
-4. **Volume** (обязательно): добавь к сервису Volume с mount path **`/data`**. Без него база стирается при каждом деплое.
-5. Сделай **Redeploy**. В **Deploy Logs** должна быть строка `Telegram webhook and menu button set for ...`, а `https://<домен>/healthz` должен отвечать `{"ok":true}`.
+4. **Запуск и обновление:** `docker compose up -d --build --wait` для первой
+   сборки, `./deploy/deploy.sh` — для обычного обновления из `main`.
+   Каталог `./data` монтируется в контейнер как `/data`; без него база и
+   cookies теряются при пересоздании контейнера.
 
-Переезд в другой регион (новый volume, перенос БД и cookies, cutover) —
-[docs/eu-migration.md](docs/eu-migration.md).
+5. **Проверка:** `curl -fsS https://<домен>/healthz` → `{"ok":true}`;
+   `docker compose logs -f app` — ждать строку
+   `Telegram webhook and menu button set for ...`.
 
-**Деньги.** Railway считает CPU, память, диск и исходящий трафик. Музыка идёт через сервер (так устроен аудио-прокси, см. ARCHITECTURE.md), это примерно 5 МБ трафика на песню. Пробный период даёт немного кредитов, дальше для постоянной работы реалистичен план Hobby. Актуальные цены смотри на railway.com.
+**Бэкапы и откат.** `./deploy/backup.sh` снимает консистентный снимок БД
+через `python -m app.migration` в `data/backups` (WAL-safe) и копирует туда
+cookies; снимки БД хранятся 14 дней, cookies — 60. Тот же скрипт стоит в
+cron (`15 3 * * *`, лог `/root/lammot-backup.log`). `./deploy/deploy.sh`
+делает снимок и перед обновлением, а текущий образ сохраняет как
+`lammot-app:prev`: если `up -d` не дождался healthy, скрипт сам откатывает
+контейнер на этот образ. Путь к БД зафиксирован в `docker-compose.yml`
+(`DATABASE_PATH=/data/lammot.db`), `.env` его не переопределяет.
+
+**Деньги.** Платитcя сам VPS. Музыка идёт через сервер (так устроен
+аудио-прокси, см. ARCHITECTURE.md), это примерно 5 МБ трафика на песню —
+следи за лимитом трафика у провайдера.
 
 ---
 
@@ -162,27 +187,27 @@ git commit -m "feat: sprint 5 — sqlite database, user id from initData, audio 
 git add frontend/
 git commit -m "feat: sprints 6-7 — frontend, player, themes, playlists, settings"
 
-git add Dockerfile docker-entrypoint.sh .dockerignore railway.json ARCHITECTURE.md README.md
-git commit -m "feat: sprint 8 — docker image, railway config, docs"
+git add Dockerfile docker-entrypoint.sh .dockerignore docker-compose.yml Caddyfile ARCHITECTURE.md README.md
+git commit -m "feat: sprint 8 — docker image, deploy files, docs"
 
 git push -u origin sprints-5-8
 ```
 
-Затем на GitHub создай Pull Request `sprints-5-8 → main`, проверь вкладку **Files changed** и сделай merge. Railway пересоберёт приложение из `main`.
+Затем на GitHub создай Pull Request `sprints-5-8 → main`, проверь вкладку **Files changed** и сделай merge. После merge сервер обновляется командой `./deploy/deploy.sh` (см. шаг 4).
 
 ---
 
 ## 8. Если что-то не работает
 
-**`/start` молчит.** Проверь, что `PUBLIC_URL` задан и начинается с `https://`, и найди в логах строку про webhook. Если там `Telegram setup failed: setWebhook: ...`, причина в тексте. Частая история: тот же токен запущен в другом месте (локально и на Railway одновременно).
+**`/start` молчит.** Проверь, что `PUBLIC_URL` задан и начинается с `https://`, и найди в логах строку про webhook. Если там `Telegram setup failed: setWebhook: ...`, причина в тексте. Частая история: тот же токен запущен в другом месте (локально и на сервере одновременно).
 
 **«Your session has expired».** Telegram-данные входа действуют 24 часа. Закрой Mini App и открой её снова из бота.
 
-**Песни не играют, в логах `yt-dlp failed`.** Обнови yt-dlp (`pip install -U "yt-dlp[default]"`, на Railway — Redeploy) и проверь, что Deno установлен (`deno --version`). YouTube часто меняется, старые версии yt-dlp перестают работать.
+**Песни не играют, в логах `yt-dlp failed`.** Обнови yt-dlp (`pip install -U "yt-dlp[default]"`, на сервере — `./deploy/deploy.sh`) и проверь, что Deno установлен (`deno --version`). YouTube часто меняется, старые версии yt-dlp перестают работать.
 
 **В логах «Sign in to confirm you're not a bot».** YouTube блокирует IP сервера. Укажи `YTDLP_COOKIES_FILE` с cookies **отдельного, одноразового** Google-аккаунта: это данные входа, их нельзя коммитить, а аккаунт могут заблокировать. Второй файл можно положить в `YTDLP_RESERVE_COOKIES_FILE`: при bot-check резолвер один раз попробует его и переключится. Замена cookies без redeploy: отправь боту файл документом с подписью `/cookies` (только `OWNER_TG_ID`); сервер сначала проверит файл на тестовом треке, затем атомарно заменит старый. `/cookies reserve` заменяет резервный файл. Состояние резолвера видно в `GET /health`, алерты о смене состояния приходят владельцу в Telegram. Подробности — в FAQ yt-dlp.
 
-**База пропала после деплоя.** Не подключён Volume на `/data` или `DATABASE_PATH` указывает не туда.
+**База пропала после деплоя.** Не смонтирован `./data:/data` в `docker-compose.yml`, нет прав на `/opt/lammot/data` или `DATABASE_PATH` указывает не туда.
 
 **Ссылка на плейлист открывает чат, а не плеер.** Не включена Main Mini App в BotFather (шаг 5).
 

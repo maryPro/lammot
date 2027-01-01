@@ -691,11 +691,11 @@ class TestBotCheckGate:
 class TestOptionalOptions:
     def test_cache_dir_and_pot_url_are_passed_only_when_configured(self, monkeypatch):
         monkeypatch.setenv("YTDLP_CACHE_DIR", "/data/cache")
-        monkeypatch.setenv("BGUTIL_BASE_URL", "http://bgutil.railway.internal:4416")
+        monkeypatch.setenv("BGUTIL_BASE_URL", "http://bgutil:4416")
         opts = _ydl_opts()
         assert opts["cachedir"] == "/data/cache"
         assert opts["extractor_args"]["youtubepot-bgutilhttp"]["base_url"] == [
-            "http://bgutil.railway.internal:4416"
+            "http://bgutil:4416"
         ]
 
 

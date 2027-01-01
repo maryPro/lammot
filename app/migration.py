@@ -5,9 +5,11 @@ The database runs in WAL mode, so copying only ``lammot.db`` can lose rows
 that still live in the ``-wal`` file.  SQLite's backup API takes a consistent
 snapshot while the service keeps running.
 
-The module ships inside the Docker image, so it can be executed on Railway:
+The module ships inside the Docker image, so it can run on the VPS (or in a
+throwaway container) without stopping the app:
 
-    python -m app.migration --source /data/lammot.db --dest /data/lammot-backup.db
+    docker compose exec -T app python -m app.migration \
+        --source /data/lammot.db --dest /data/backups/lammot.db
     python -m app.migration --verify ./lammot-backup.db
 
 Both commands print JSON; the exit code is 0 only when integrity_check is ok.

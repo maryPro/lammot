@@ -7,7 +7,7 @@ Google's CDN (*.googlevideo.com).
 
 Important: a googlevideo URL is tied to the IP address that resolved it.
 The browser therefore cannot play it directly when the server runs elsewhere
-(Railway); app/main.py relays the audio through /audio/{video_id}. The server
+(on the VPS); app/main.py relays the audio through /audio/{video_id}. The server
 still never stores audio — it only passes bytes through.
 
 Format priority:
@@ -200,8 +200,8 @@ def _prefetch_client_sets() -> Tuple[Tuple[str, ...], ...]:
 
 
 # The preprocessed player cache is ~4.4 MB per player version and yt-dlp does
-# not rotate it.  Keep the newest three and prune older files so the 434 MB
-# Railway volume cannot fill up.
+# not rotate it.  Keep the newest three and prune older files so the cachedir
+# (/data/cache) cannot fill up the VPS disk.
 _PLAYER_CACHE_KEEP = 3
 _CACHE_CLEANUP_INTERVAL = 6 * 3600
 _cache_cleanup_lock = threading.Lock()
@@ -287,11 +287,12 @@ _RESOLVE_CONCURRENCY = _env_int(
 )
 _RESOLVE_SEMAPHORE = threading.BoundedSemaphore(_RESOLVE_CONCURRENCY)
 # Global cap on yt-dlp extractions, not just race pool workers.  Each
-# extraction may start a Deno JSC solver (~250 MB with the Dockerfile's
-# DENO_V8_FLAGS), so three is the most that fit next to Python in the 1 GB
-# Railway container.  Parallel prefetch mode raises the default to four: three
-# prefetch jobs plus one reserved for a tap.  Watch memory and bot checks when
-# enabling it.
+# extraction may start a Deno JSC solver (up to a 384 MB heap with the
+# Dockerfile's DENO_V8_FLAGS), so the 2 GB VPS keeps three of them only when
+# YTDLP_EXTRACT_CONCURRENCY is lowered: production runs 2, which fits the
+# 1400m APP_MEM_LIMIT.  Parallel prefetch mode raises the default to four:
+# three prefetch jobs plus one reserved for a tap.  Watch memory and bot
+# checks when enabling it.
 _EXTRACT_CONCURRENCY = _env_int(
     "YTDLP_EXTRACT_CONCURRENCY", 4 if _PREFETCH_PARALLEL else 3
 )
@@ -378,7 +379,7 @@ _FORMAT_UNAVAILABLE_RE = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Resolver state (in-memory; a single Railway process)
+# Resolver state (in-memory; a single process)
 # ---------------------------------------------------------------------------
 _STATE_LOCK = threading.RLock()
 _STATE: Dict[str, object] = {
@@ -553,7 +554,7 @@ def _ydl_opts(
         },
     }
 
-    # Optional persistent player/n-sig cache on the Railway volume.  This is
+    # Optional persistent player/n-sig cache on the /data volume.  This is
     # deliberately opt-in: local runs and tests must not write to /data.
     cache_dir = os.getenv("YTDLP_CACHE_DIR", "").strip()
     if cache_dir:

@@ -1,4 +1,4 @@
-# LammotBot — production image (Railway builds this automatically)
+# LammotBot — production image (built by docker compose on the VPS)
 
 # Deno: the JavaScript runtime yt-dlp needs for YouTube (since yt-dlp 2025.11)
 FROM denoland/deno:bin-2.7.7 AS deno
@@ -22,8 +22,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # app/resolver.py) is much heavier than a plain n/sig challenge: 160 MB
     # aborts with "JavaScript out of memory" and leaves the cache empty, so
     # every resolve pays the full EJS analysis.  384 MB completes the player
-    # preprocessing; keep extraction concurrency at 2 or less on a 1-2 GB
-    # host (two solvers plus Python fit in about 1.4 GB).
+    # preprocessing; two solvers plus Python fit the 1400m APP_MEM_LIMIT of the
+    # 2 GB VPS, so production keeps YTDLP_EXTRACT_CONCURRENCY=2.
     DENO_V8_FLAGS=--max-old-space-size=384,--max-semi-space-size=4
 
 WORKDIR /app

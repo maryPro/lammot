@@ -40,7 +40,7 @@ from app import auth, artist, bot, database, radio, resolver, search
 from app.prefetch import SearchPrefetcher
 
 logger = logging.getLogger("lammot.api")
-# Railway labels stderr as [err]; expected INFO lines must go to stdout.
+# Docker logs label stderr as [err]; expected INFO lines must go to stdout.
 logging.basicConfig(stream=sys.stdout, level=os.getenv("LOG_LEVEL", "INFO"))
 
 # httpx logs every request URL at INFO; Bot API URLs contain the bot token.
@@ -55,13 +55,13 @@ if not BOT_TOKEN:
     # Fail fast: without the token anyone could forge initData signatures.
     raise RuntimeError(
         "BOT_TOKEN environment variable is not set. "
-        "Set it in Railway variables (or .env locally) before starting the app."
+        "Set it in /opt/lammot/.env on the server (or .env locally) before starting the app."
     )
 
 # How long initData stays valid, seconds (replay protection)
 INIT_DATA_MAX_AGE = int(os.getenv("INIT_DATA_MAX_AGE", "86400"))  # 24 h
 
-# Public HTTPS address of this app, e.g. https://lammot.up.railway.app
+# Public HTTPS address of this app, e.g. https://lammot.duckdns.org
 PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
 if PUBLIC_URL and not PUBLIC_URL.startswith("https://"):
     raise RuntimeError("PUBLIC_URL must start with https:// (Telegram requires HTTPS)")
@@ -76,7 +76,7 @@ MINI_APP_SHORT_NAME = os.getenv("MINI_APP_SHORT_NAME", "").strip() or None
 # tools/tests; an empty value falls back to PUBLIC_URL.
 ALLOWED_ORIGINS = [
     o.strip()
-    for o in (os.getenv("ALLOWED_ORIGINS") or PUBLIC_URL or "https://lammot.up.railway.app").split(",")
+    for o in (os.getenv("ALLOWED_ORIGINS") or PUBLIC_URL or "").split(",")
     if o.strip()
 ]
 
@@ -474,7 +474,7 @@ app.add_middleware(
 
 
 # ---------------------------------------------------------------------------
-# Rate limiting (in-memory, per Telegram user; one process on Railway)
+# Rate limiting (in-memory, per Telegram user; one process on the server)
 # ---------------------------------------------------------------------------
 class RateLimiter:
     def __init__(self, limit: int, window: float = 60.0):

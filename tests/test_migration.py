@@ -1,9 +1,9 @@
 """
-tests/test_migration.py — safe SQLite backup/verify for the EU volume move.
+tests/test_migration.py — safe SQLite backup/verify for volume moves.
 
 The production database runs in WAL mode, so copying only ``lammot.db`` can
 lose recently committed rows.  ``app/migration.py`` uses SQLite's backup API
-and must be testable without network or Railway.
+and must be testable without network or Docker.
 """
 
 from __future__ import annotations

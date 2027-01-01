@@ -1,7 +1,7 @@
 #!/bin/sh
-# Starts LammotBot. Railway mounts volumes owned by root, so when the container
-# starts as root we hand the database folder to the app user and drop root
-# before the app starts. The app itself never runs as root.
+# Starts LammotBot. The host bind mount ./data may be owned by root, so when the
+# container starts as root we hand the database folder to the app user and drop
+# root before the app starts. The app itself never runs as root.
 set -eu
 
 DB_DIR="$(dirname "${DATABASE_PATH:-/data/lammot.db}")"

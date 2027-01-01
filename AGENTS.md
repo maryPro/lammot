@@ -10,7 +10,7 @@ Lammot is a Telegram Mini App music player.
 - **Frontend:** `frontend/index.html`, `frontend/style.css`, `frontend/app.js` (vanilla JS, no frameworks).
 - **Entry Point:** `app/main.py`. Architecture: `ARCHITECTURE.md`. UI Spec: `UI_SPEC.md`.
 - **Project status:** `docs/PROJECT_STATUS.md` — read this first for current tasks, known issues, and recent decisions.
-- **Deployment:** Docker on Railway auto-deployed from `main`.
+- **Deployment:** Docker Compose + Caddy on the VPS (nano G11s) at `/opt/lammot`; `main` is shipped with `./deploy/deploy.sh`.
 
 ## Commands
 
@@ -71,6 +71,6 @@ Lammot is a Telegram Mini App music player.
 
 ## Security & Environment
 
-- Local `.env` must contain the **test** bot token only. The production token lives exclusively in Railway Variables.
-- The bot uses a single webhook: never run the production bot locally at the same time as Railway.
+- Local `.env` must contain the **test** bot token only. The production token lives exclusively in `/opt/lammot/.env` on the VPS.
+- The bot uses a single webhook: never run the production bot locally at the same time as the VPS.
 - `PUBLIC_URL` changes whenever `cloudflared`/`ngrok` restarts — update `.env` and restart `uvicorn` after each tunnel restart.
