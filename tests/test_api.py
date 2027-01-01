@@ -824,9 +824,21 @@ async def test_canary_sets_bot_check_state(client, monkeypatch):
 
 async def test_canary_sets_ok_state(client, monkeypatch):
     monkeypatch.setenv("CANARY_VIDEO_IDS", VID)
-    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL):
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main._warm_cdn", return_value=True):
         await main._run_canary_once()
     assert resolver.get_state()["status"] == "ok"
+
+
+async def test_canary_reports_degraded_when_cdn_blocks_bytes(client, monkeypatch):
+    """A 403 from googlevideo must fail /health: resolving alone is not playback."""
+    monkeypatch.setenv("CANARY_VIDEO_IDS", VID)
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main._warm_cdn", return_value=False):
+        await main._run_canary_once()
+    state = resolver.get_state()
+    assert state["status"] == "degraded"
+    assert state["reason"] == "canary_cdn_blocked"
 
 
 async def test_audio_relay_returns_503_on_bot_check(client, headers, cdn):

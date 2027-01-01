@@ -92,8 +92,9 @@ WebView (iOS/Android) и автотест-суррогат в Chromium — [docs
 ## 4. Деплой на VPS
 
 Прод — это VPS **nano G11s** (Ubuntu 24.04, 2 vCPU, 2 ГБ RAM): Docker Compose
-поднимает `app` + `caddy`, Caddy выпускает Let's Encrypt и проксирует
-стриминг на `app:8000`. Код и данные лежат в `/opt/lammot`, музыкальная база
+поднимает `app` + `caddy` + `bgutil`, Caddy выпускает Let's Encrypt и проксирует
+стриминг на `app:8000`, а `bgutil` выдаёт YouTube GVS PO-токены (без них
+googlevideo отвечает 403 на скачивание даже после успешного резолва). Код и данные лежат в `/opt/lammot`, музыкальная база
 и cookies — в `/opt/lammot/data`, снаружи открыты только 22, 80 и 443.
 
 1. **DNS:** A-запись домена на IP сервера (сейчас `lammot.duckdns.org`).
@@ -122,7 +123,8 @@ WebView (iOS/Android) и автотест-суррогат в Chromium — [docs
    Полный список — в `.env.example`.
 
 4. **Запуск и обновление:** `docker compose up -d --build --wait` для первой
-   сборки, `./deploy/deploy.sh` — для обычного обновления из `main`.
+   сборки (образ `brainicism/bgutil-ytdlp-pot-provider` скачается сам),
+   `./deploy/deploy.sh` — для обычного обновления из `main`.
    Каталог `./data` монтируется в контейнер как `/data`; без него база и
    cookies теряются при пересоздании контейнера.
 
