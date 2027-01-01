@@ -3,12 +3,14 @@ venv/
 __pycache__/
 *.pyc
 .pytest_cache/
-.env
+.env*
+!.env.example
 .DS_Store
 *.sqlite3
 *.db
 *.db-wal
 *.db-shm
 *.patch
-cookies*.txt
+*cookies*.txt
+/data/
 /tmp/

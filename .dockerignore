@@ -6,11 +6,12 @@ __pycache__
 *.pyc
 .pytest_cache
 tests
-.env
+data
+.env*
 *.db
 *.db-wal
 *.db-shm
 *.patch
-cookies*.txt
+*cookies*.txt
 *.md
 !README.md

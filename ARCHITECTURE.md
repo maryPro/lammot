@@ -1,7 +1,7 @@
 # LammotBot — Architecture
 
 **Telegram Mini App Music Player**
-Version: 1.5 | Stack: Python + FastAPI + SQLite + HTML/CSS/JS | Deploy: Docker on Railway
+Version: 1.6 | Stack: Python + FastAPI + SQLite + HTML/CSS/JS | Deploy: Docker Compose + Caddy on a VPS
 
 Last verified against: `main @ 9d7a776` (2026-11-21)
 Project status: [docs/PROJECT_STATUS.md](docs/PROJECT_STATUS.md)
@@ -122,12 +122,16 @@ lammot/
 │   └── js/player-time.test.js
 ├── docs/
 │   ├── bugfix-workflow.md       # Bugfix process and branch rules
-│   ├── eu-migration.md          # EU volume move runbook (Russian)
+│   ├── playback-flow.md         # Playback path and first-sound latency map (Russian)
 │   └── PROJECT_STATUS.md        # Living status journal
 ├── .github/workflows/tests.yml  # CI: pytest -m "not integration"
 ├── Dockerfile                   # Python 3.12 + Deno, non-root user
-├── docker-entrypoint.sh         # Hands the volume to the app user, starts uvicorn
-├── railway.json                 # Dockerfile build, /healthz healthcheck
+├── docker-entrypoint.sh         # Hands the data dir to the app user, starts uvicorn
+├── docker-compose.yml           # app + caddy, ./data:/data, mem_limit, healthcheck
+├── Caddyfile                    # TLS for {$DOMAIN}, streaming without buffering
+├── deploy/
+│   ├── deploy.sh                # fetch origin/main, build, up -d, healthcheck
+│   └── backup.sh                # WAL-safe DB snapshot + cookies, cron-driven
 ├── requirements.txt             # runtime
 ├── requirements-dev.txt         # runtime + pytest
 ├── .env.example                 # all settings, documented (real .env is never committed)
@@ -136,8 +140,8 @@ lammot/
 ```
 
 `app/migration.py` is a CLI (`python -m app.migration`) that uses the SQLite
-backup API, so it captures rows still in the WAL file. `docs/eu-migration.md`
-describes how it is used for the EU volume move.
+backup API, so it captures rows still in the WAL file. `deploy/backup.sh` runs
+it inside the running container.
 
 ---
 
@@ -328,7 +332,7 @@ has no artist channel (all Extended videos).
 | `POST` | `/api/playlists/{playlist_id}/tracks` | ✓ | Add track |
 | `DELETE` | `/api/playlists/{playlist_id}/tracks/{video_id}` | ✓ | Remove track |
 | `POST` | `/telegram/webhook` | secret header | Bot updates from Telegram |
-| `GET` | `/healthz` | public | Healthcheck for Railway |
+| `GET` | `/healthz` | public | Liveness probe for docker compose |
 | `GET` | `/health` | public | Last canary/resolver state (never resolves) |
 
 The frontend is mounted last at `/` with `StaticFiles(html=True)`.
@@ -369,8 +373,8 @@ The frontend is mounted last at `/` with `StaticFiles(html=True)`.
 
 ## 6. Database Schema (`app/database.py`)
 
-**SQLite** via `aiosqlite` (async). File path from `DATABASE_PATH` (on Railway:
-`/data/lammot.db` on a volume). `PRAGMA foreign_keys = ON` is set on every
+**SQLite** via `aiosqlite` (async). File path from `DATABASE_PATH` (in Docker:
+`/data/lammot.db`, the host's `./data` bind mount). `PRAGMA foreign_keys = ON` is set on every
 connection; WAL mode and the schema are set once in `init_db()`.
 
 Retention: the newest 50 searches and 200 plays are kept per user; older rows
@@ -522,13 +526,18 @@ shares the existing `search_limiter` (60/min); artist and album pages share one
 
 ## 8. Hosting & Operations
 
-**Platform: Railway**, built from the `Dockerfile` (`railway.json`).
+**Platform: VPS (nano G11s, Ubuntu 24.04, 2 vCPU / 2 GB RAM)** in
+`/opt/lammot`, orchestrated by `docker compose` (`app` + `caddy`).
 
 | What | How |
 |---|---|
-| Backend + frontend | One Railway service; FastAPI serves `frontend/` with `StaticFiles` |
-| SQLite | Railway volume mounted at `/data`, `DATABASE_PATH=/data/lammot.db` |
-| Secrets | Railway Variables (`BOT_TOKEN`), never in git |
+| Backend + frontend | One `app` container; FastAPI serves `frontend/` with `StaticFiles` |
+| Edge | `caddy` publishes 80/443, gets Let's Encrypt for `DOMAIN`, proxies `app:8000` with `flush_interval -1` (no audio buffering) |
+| SQLite | Bind mount `./data:/data`, `DATABASE_PATH=/data/lammot.db` |
+| Secrets | `/opt/lammot/.env` (`chmod 600`, `env_file` in compose), never in git |
+| Deploy | `./deploy/deploy.sh` on the server: `git reset --hard origin/main` → build → `up -d` |
+| Backups | `./deploy/backup.sh` (cron `15 3 * * *`): `app.migration` snapshots into `data/backups`; DB kept 14 days, cookies 60 |
+| Rollback | `deploy.sh` keeps the serving image as `lammot-app:prev` and restores it when `up -d` fails; a DB snapshot is taken first |
 | Bot webhook | Set automatically on startup when `PUBLIC_URL` is set |
 | Health | `GET /healthz` (liveness) and `GET /health` (resolver state) |
 | Process user | Non-root (uid 10001); entrypoint gives it the volume |
@@ -551,8 +560,11 @@ shares the existing `search_limiter` (60/min); artist and album pages share one
   player-client chain; the recommended value is `web,default`, and `default`
   is appended when the override omits it. `BGUTIL_BASE_URL` enables a bgutil
   PO-token provider when the plugin is installed.
-- **Volume move** — see [docs/eu-migration.md](docs/eu-migration.md) for the
-  WAL-safe backup/restore runbook.
+- **Backups and moves** — never copy `lammot.db` alone while the app runs: the
+  WAL file holds committed rows. Use `python -m app.migration` (also wrapped by
+  `deploy/backup.sh`), which takes a consistent snapshot through SQLite's
+  backup API. To restore, stop the stack, delete `lammot.db-wal`/`-shm`, put the
+  snapshot in place as `lammot.db`, then start the stack.
 
 ### Single-process assumptions
 
@@ -561,8 +573,10 @@ prefetch queue, and resolver state are process-local. Running multiple
 replicas would split this state, multiply yt-dlp load, and create SQLite write
 contention. Keep one replica.
 
-Costs: Railway bills usage (CPU, RAM, volume, egress). Audio relay traffic is
-egress. Check current prices on railway.com before relying on the free tier.
+Costs: one VPS, billed monthly by the provider. Audio relay traffic is egress,
+about 5 MB per track; watch the provider's traffic limit. `APP_MEM_LIMIT`
+(compose `mem_limit`, default `1600m`) keeps the app inside the 2 GB RAM
+while leaving room for Caddy and the OS.
 
 ---
 

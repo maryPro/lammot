@@ -1,6 +1,6 @@
 # Lammot — Project Status
 
-Last updated: 2026-11-25
+Last updated: 2027-01-01
 Verified against: `main @ dfc59ac` (2026-11-25)
 Maintained by: Project Manager / Architect
 
@@ -40,7 +40,7 @@ Maintained by: Project Manager / Architect
 |---|---|---|---|---|---|---|
 | PREFETCH-001 | High | After a search, waiting several seconds and tapping the top result can still take ~4–11 s to start audio. The final query’s prefetch can be blocked behind a stale in-flight job, and a tap can then wait for a cold resolve that competes with background extraction for slots. | Search prefetch / resolver | Use `SEARCH_PREFETCH_ENABLED=0` as an operational fallback if prefetch makes latency worse; otherwise retry | Add a settle window; give prefetch its own 1-slot sequential extraction path; add correlation/timing logs and regression tests; verify production `api_stream resolve_ms` and `audio_relay first_chunk_ms` | 2026-11-20 |
 | PREFETCH-002 | Medium | Parallel yt-dlp extractions can truncate or rewrite the shared cookies file, producing `does not look like a Netscape format cookies file` and risking permanent cookie corruption. | Resolver / cookies | Re-upload cookies with `/cookies` if errors persist | Make extraction read-only for cookies; keep `/cookies` as the only atomic writer; add a test | 2026-11-20 |
-| RESOLVER-001 | High | Many tracks fail with `FormatUnavailableError`; `/api/stream` returns 502 (or 404 after a negative prefetch) and music does not start. Logs show repeated `Requested format is not available`; `/health` reports `last_error_class: FormatUnavailableError`; there are no bot-check errors. | Resolver / yt-dlp player clients | Set `YTDLP_PLAYER_CLIENTS=web,default` in Railway production and restart. The fast and tap passes then use a client set that exposes itags 140/251/18. | Implemented in `resolver-format-fix`: every client set now includes `default`, `_ydl_opts()` uses `format="all"`, and standalone `web`/`web_embedded` sets are gone. Deploy and verify the failing tracks, then close | 2026-11-25 |
+| RESOLVER-001 | High | Many tracks fail with `FormatUnavailableError`; `/api/stream` returns 502 (or 404 after a negative prefetch) and music does not start. Logs show repeated `Requested format is not available`; `/health` reports `last_error_class: FormatUnavailableError`; there are no bot-check errors. | Resolver / yt-dlp player clients | Set `YTDLP_PLAYER_CLIENTS=web,default` in `/opt/lammot/.env` on the VPS and restart the stack. The fast and tap passes then use a client set that exposes itags 140/251/18. | Implemented in `resolver-format-fix`: every client set now includes `default`, `_ydl_opts()` uses `format="all"`, and standalone `web`/`web_embedded` sets are gone. Deploy and verify the failing tracks, then close | 2026-11-25 |
 
 ## Known limitations / tech debt
 
@@ -61,6 +61,7 @@ Maintained by: Project Manager / Architect
 
 | Date | Decision | Why | Evidence |
 |---|---|---|---|
+| 2027-01-01 | Production moved from Railway to the VPS (nano G11s); `railway.json` and `docs/eu-migration.md` are removed, deploy is `docker compose` (`app` + `caddy`) driven by `deploy/deploy.sh`, backups by `deploy/backup.sh` | The Railway trial expired and the service can no longer start; the VPS is the only production host | `docker-compose.yml`, `Caddyfile`, `deploy/`, `README.md`, `ARCHITECTURE.md` |
 | 2026-11-25 | Every resolver client set includes `default`; `web` is only used as `web,default`; `_ydl_opts()` sets `format="all"`; standalone `web`/`web_embedded` sets are gone | Production failed many tracks with `FormatUnavailableError`. Local reproduction on `rnO-MflYxCw` with yt-dlp 2026.10.26 and 2026.11.23: `web`, `web_embedded`, and `web,web_embedded` all return `Requested format is not available`, while `web,default`, `web_embedded,default`, and `default` return 43–50 formats including 140/251/18. The implicit yt-dlp selector also fails when a response has only muxed/SABR formats | `app/resolver.py`, `tests/test_resolver.py`, `ARCHITECTURE.md` |
 | 2026-11-22 | The artist page closes on swipe down or a top-right down-chevron and shows the same grabber pill as the player; artist names stay tappable in lists without an underline; the player keeps the only artist underline; Up next pins `×` to the right edge | The artist page looked like a modal but only offered Telegram Back; list underlines added visual noise; unequal title lengths made the queue remove column ragged. Swipe starts only at the top of the page and only for vertical drags so shelves and scrolling keep working | `frontend/app.js`, `frontend/style.css`, `tests/js/artist-profile-ux.test.js`, `tests/js/artist-links.test.js`, `tests/js/up-next-layout.test.js` |
 | 2026-11-21 | Search rows use the borderless `♡`/`♥` again instead of the filled `＋`/`✓`; artist links were underlined in every track list (reverted on 2026-11-22); and when a track has no duration metadata on the iOS AAC relay, the doubled AVFoundation media estimate is halved | The plus read as a cross and split the favourite control from every other list; artist links looked like plain text in Favorites and playlists; the artist Popular shelf can omit durations, which let the player show 7:07 for a 3:34 track. Halving is gated on the known Apple media stack plus the AAC relay, so other platforms keep the raw media duration | `frontend/app.js`, `frontend/player-time.js`, `frontend/audio-format.js`, `frontend/style.css`, `tests/js/player-time.test.js`, `tests/js/track-row-layout.test.js`, `tests/js/favorite-heart.test.js` |
@@ -88,6 +89,7 @@ Maintained by: Project Manager / Architect
 
 | Date | Change | Commit / PR |
 |---|---|---|
+| 2027-01-01 | Railway config and EU-migration runbook removed; docs, comments and `.env.example` rewritten for the VPS; compose/Caddyfile/deploy scripts added | uncommitted (branch `chore/drop-railway-vps`) |
 | 2026-11-22 | Artist page swipe/chevron close, Up next remove alignment, and artist links in Favorites/playlists (`fix-bugs-artist` worktree) | `dfc59ac` (#56) |
 | 2026-11-21 | Player duration, artist-link underline, and search hearts (`fix-2-artist` worktree) | `9d7a776` (#55) |
 | 2026-11-21 | Track row alignment, artist page header/duration/heart fix (`fix-artist` worktree) | `be275d9` (#54) |
@@ -133,7 +135,7 @@ Maintained by: Project Manager / Architect
   starts the first result alone.
 - Fix `PREFETCH-001`: stale in-flight prefetch and extraction-slot contention.
 - Fix `PREFETCH-002`: concurrent cookie writes during yt-dlp extraction.
-- Reduce log noise: expected INFO must not appear as Railway `[err]`.
+- Reduce log noise: expected INFO must not appear as Docker `[err]`.
 - Close the JS test coverage gap in CI: run `tests/js/player-time.test.js`.
 - Decide whether to remove or wire up the unused SQLite cache tables.
 - Keep docs and this status file current after behavior changes.
@@ -157,4 +159,4 @@ Maintained by: Project Manager / Architect
 - [UI_SPEC.md](../UI_SPEC.md)
 - [AGENTS.md](../AGENTS.md)
 - [docs/bugfix-workflow.md](bugfix-workflow.md)
-- [docs/eu-migration.md](eu-migration.md)
+- [docs/playback-flow.md](playback-flow.md)
