@@ -8,8 +8,13 @@ services:
     environment:
       # Pinned here, not in .env: the database must stay on the bind mount.
       DATABASE_PATH: /data/lammot.db
+      # PO-token provider sidecar: googlevideo answers 403 without GVS tokens.
+      BGUTIL_BASE_URL: ${BGUTIL_BASE_URL:-http://bgutil:4416}
     volumes:
       - ./data:/data
+    depends_on:
+      bgutil:
+        condition: service_started
     expose:
       - "8000"
     mem_limit: ${APP_MEM_LIMIT:-1400m}
@@ -20,6 +25,18 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  bgutil:
+    # Generates YouTube GVS PO tokens over HTTP on :4416; the yt-dlp plugin in
+    # the app image (bgutil-ytdlp-pot-provider) calls it via BGUTIL_BASE_URL.
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    restart: unless-stopped
+    expose:
+      - "4416"
+    mem_limit: 512m
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }

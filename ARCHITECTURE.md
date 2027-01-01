@@ -530,19 +530,20 @@ shares the existing `search_limiter` (60/min); artist and album pages share one
 ## 8. Hosting & Operations
 
 **Platform: VPS (nano G11s, Ubuntu 24.04, 2 vCPU / 2 GB RAM)** in
-`/opt/lammot`, orchestrated by `docker compose` (`app` + `caddy`).
+`/opt/lammot`, orchestrated by `docker compose` (`app` + `caddy` + `bgutil`).
 
 | What | How |
 |---|---|
 | Backend + frontend | One `app` container; FastAPI serves `frontend/` with `StaticFiles` |
 | Edge | `caddy` publishes 80/443, gets Let's Encrypt for `DOMAIN`, proxies `app:8000` with `flush_interval -1` (no audio buffering) |
+| PO tokens | `bgutil` sidecar (`brainicism/bgutil-ytdlp-pot-provider`, :4416); the `bgutil-ytdlp-pot-provider` yt-dlp plugin calls it via `BGUTIL_BASE_URL` |
 | SQLite | Bind mount `./data:/data`, `DATABASE_PATH=/data/lammot.db` |
 | Secrets | `/opt/lammot/.env` (`chmod 600`, `env_file` in compose), never in git |
 | Deploy | `./deploy/deploy.sh` on the server: `git reset --hard origin/main` → build → `up -d` |
 | Backups | `./deploy/backup.sh` (cron `15 3 * * *`): `app.migration` snapshots into `data/backups`; DB kept 14 days, cookies 60 |
 | Rollback | `deploy.sh` keeps the serving image as `lammot-app:prev` and restores it when `up -d` fails; a DB snapshot is taken first |
 | Bot webhook | Set automatically on startup when `PUBLIC_URL` is set |
-| Health | `GET /healthz` (liveness) and `GET /health` (resolver state) |
+| Health | `GET /healthz` (liveness) and `GET /health` (resolver state; the canary also fetches `Range: bytes=0-1` so a CDN 403 shows as `degraded` / `canary_cdn_blocked`) |
 | Process user | Non-root (uid 10001); entrypoint gives it the volume |
 
 ### Resolver operations

@@ -7,3 +7,6 @@ ytmusicapi>=1.7.0
 # [default] pulls in yt-dlp-ejs; YouTube also needs the Deno runtime (see README).
 # Keep yt-dlp fresh: YouTube changes often and old versions stop working.
 yt-dlp[default]>=2025.11.12
+# GVS PO tokens for streaming (the bgutil:http provider, see BGUTIL_BASE_URL).
+# Without them googlevideo answers 403 for resolved URLs on datacenter IPs.
+bgutil-ytdlp-pot-provider>=2.0.2

@@ -169,17 +169,19 @@ def _get_http() -> httpx.AsyncClient:
     return _http_client
 
 
-async def _warm_cdn(url: str, headers: Dict[str, str]) -> None:
+async def _warm_cdn(url: str, headers: Dict[str, str]) -> bool:
     """
     Send a 1-byte Range request to the CDN URL returned by the resolver.
 
     This happens after /api/stream has already answered, while the frontend
     is still setting ``audio.src``.  It opens the DNS/TLS/HTTP connection and
     fills the shared keep-alive pool, so the first /audio request does not pay
-    that cost.  Never logs the URL or headers.
+    that cost.  Returns False when the CDN refuses the bytes (403/410), which
+    is what the canary uses to tell "resolved" from "playable".  Never logs
+    the URL or headers.
     """
     if not url:
-        return
+        return False
     warm_headers = dict(headers)
     warm_headers["Range"] = "bytes=0-1"
     client = _get_http()
@@ -194,12 +196,15 @@ async def _warm_cdn(url: str, headers: Dict[str, str]) -> None:
                 resp.status_code,
                 (time.perf_counter() - started) * 1000,
             )
+            return resp.status_code < 400
         finally:
             await resp.aclose()
     except httpx.HTTPError as exc:
         logger.debug("cdn_warm failed: %s", type(exc).__name__)
+        return False
     except Exception as exc:  # a warm-up must never break a request path
         logger.debug("cdn_warm failed: %s", type(exc).__name__)
+        return False
 
 
 def _schedule_cdn_warm(url: str, headers: Dict[str, str]) -> None:
@@ -308,21 +313,29 @@ async def _run_canary_once() -> None:
     results: List[str] = []
     for video_id in video_ids:
         try:
-            await run_in_threadpool(
+            url = await run_in_threadpool(
                 resolver.get_stream_url, video_id, "opus", True, dedicated=True
             )
-            results.append("ok")
         except resolver.BotCheckError:
             results.append("bot_check")
+            continue
         except resolver.TransientResolveError:
             results.append("transient")
+            continue
         except Exception:
             results.append("other")
+            continue
+        # Resolving is not playback: a URL Google refuses with 403 on the
+        # first byte means the user still cannot hear anything.
+        playable = await _warm_cdn(url, resolver.get_stream_headers(video_id, "opus"))
+        results.append("ok" if playable else "cdn_blocked")
     status = _resolver_status_from(results)
     if status == "ok":
         resolver.set_status("ok", reason="canary_ok")
     elif status == "bot_check":
         resolver.set_status("bot_check", reason="canary_bot_check")
+    elif results and all(r == "cdn_blocked" for r in results):
+        resolver.set_status("degraded", reason="canary_cdn_blocked")
     else:
         resolver.set_status("degraded", reason="canary_degraded")
     await _alert_on_transition()
