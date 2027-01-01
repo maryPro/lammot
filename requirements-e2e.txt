@@ -1,0 +1,6 @@
+# Extra dependencies for the end-to-end smoke test (tests/test_webview_smoke.py).
+# Install with:
+#   pip install -r requirements-e2e.txt
+#   python -m playwright install chromium
+-r requirements-dev.txt
+playwright>=1.48

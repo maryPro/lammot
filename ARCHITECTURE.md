@@ -118,13 +118,15 @@ lammot/
 │   ├── test_search_prefetch.py
 │   ├── test_audio_format.py     # Runs audio-format.test.js through Node
 │   ├── test_trim_range.py       # Runs tests/js/trim-range.test.js through Node
+│   ├── test_webview_smoke.py    # integration: Chromium search→tap→play (docs/smoke-test.md)
 │   ├── audio-format.test.js
 │   └── js/player-time.test.js
 ├── docs/
 │   ├── bugfix-workflow.md       # Bugfix process and branch rules
 │   ├── playback-flow.md         # Playback path and first-sound latency map (Russian)
+│   ├── smoke-test.md            # Manual search→tap→play checklist for Telegram WebView
 │   └── PROJECT_STATUS.md        # Living status journal
-├── .github/workflows/tests.yml  # CI: pytest -m "not integration"
+├── .github/workflows/tests.yml  # CI: pytest -m "not integration" + node --test
 ├── Dockerfile                   # Python 3.12 + Deno, non-root user
 ├── docker-entrypoint.sh         # Hands the data dir to the app user, starts uvicorn
 ├── docker-compose.yml           # app + caddy, ./data:/data, mem_limit, healthcheck
@@ -134,6 +136,7 @@ lammot/
 │   └── backup.sh                # WAL-safe DB snapshot + cookies, cron-driven
 ├── requirements.txt             # runtime
 ├── requirements-dev.txt         # runtime + pytest
+├── requirements-e2e.txt         # + playwright for the WebView smoke test
 ├── .env.example                 # all settings, documented (real .env is never committed)
 ├── ARCHITECTURE.md
 └── UI_SPEC.md
