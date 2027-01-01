@@ -169,3 +169,5 @@ Maintained by: Project Manager / Architect
 - [AGENTS.md](../AGENTS.md)
 - [docs/bugfix-workflow.md](bugfix-workflow.md)
 - [docs/playback-flow.md](playback-flow.md)
+- [TESTING.md](../TESTING.md) — how the project is tested (for agents)
+- [PROJECT_STATUS.md](../PROJECT_STATUS.md) — owner-facing status report

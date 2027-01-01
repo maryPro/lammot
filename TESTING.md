@@ -8,6 +8,7 @@
 - `<DOMAIN>` — значение `DOMAIN` из `/opt/lammot/.env` на сервере (не секрет, но и не хардкодим).
 - Локально Python-интерпретатор — `./venv/bin/python` (в `PATH` может не быть `python`).
 - SSH-алиас VPS — `lammot-vps` (описан в `~/.ssh/config`, адрес и ключ в репозиторий не попадают).
+- Документ для владельца (простыми словами, актуальный отчёт) — [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ---
 
