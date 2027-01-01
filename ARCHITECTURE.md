@@ -556,10 +556,14 @@ shares the existing `search_limiter` (60/min); artist and album pages share one
   transitions: bot check, recovery, degradation, or cookie-account switch.
 - **yt-dlp tuning** — `YTDLP_CACHE_DIR` enables the persistent preprocessed
   player cache and n/sig cache (the Dockerfile sets `/data/cache`; the resolver
-  keeps the newest 3 player files). `YTDLP_PLAYER_CLIENTS` overrides the first
-  player-client chain; the recommended value is `web,default`, and `default`
-  is appended when the override omits it. `BGUTIL_BASE_URL` enables a bgutil
-  PO-token provider when the plugin is installed.
+  keeps the newest 3 player files). The preprocessed player analysis needs
+  `DENO_V8_FLAGS=--max-old-space-size=384` (the Dockerfile default); at 160 MB
+  Deno aborts with `Fatal JavaScript out of memory` and the cache stays empty.
+  Keep `YTDLP_EXTRACT_CONCURRENCY` at 2 on a 2 GB host. `YTDLP_PLAYER_CLIENTS`
+  overrides the first player-client chain; the recommended value is
+  `web,default`, and `default` is appended when the override omits it.
+  `BGUTIL_BASE_URL` enables a bgutil PO-token provider when the plugin is
+  installed.
 - **Backups and moves** — never copy `lammot.db` alone while the app runs: the
   WAL file holds committed rows. Use `python -m app.migration` (also wrapped by
   `deploy/backup.sh`), which takes a consistent snapshot through SQLite's
@@ -575,7 +579,7 @@ contention. Keep one replica.
 
 Costs: one VPS, billed monthly by the provider. Audio relay traffic is egress,
 about 5 MB per track; watch the provider's traffic limit. `APP_MEM_LIMIT`
-(compose `mem_limit`, default `1600m`) keeps the app inside the 2 GB RAM
+(compose `mem_limit`, default `1400m`) keeps the app inside the 2 GB RAM
 while leaving room for Caddy and the OS.
 
 ---

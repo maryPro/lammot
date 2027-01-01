@@ -287,11 +287,12 @@ _RESOLVE_CONCURRENCY = _env_int(
 )
 _RESOLVE_SEMAPHORE = threading.BoundedSemaphore(_RESOLVE_CONCURRENCY)
 # Global cap on yt-dlp extractions, not just race pool workers.  Each
-# extraction may start a Deno JSC solver (~250 MB with the Dockerfile's
-# DENO_V8_FLAGS), so three keeps the peak inside the 1600m app budget of the
-# 2 GB VPS.  Parallel prefetch mode raises the default to four: three
-# prefetch jobs plus one reserved for a tap.  Watch memory and bot checks when
-# enabling it.
+# extraction may start a Deno JSC solver (up to a 384 MB heap with the
+# Dockerfile's DENO_V8_FLAGS), so the 2 GB VPS keeps three of them only when
+# YTDLP_EXTRACT_CONCURRENCY is lowered: production runs 2, which fits the
+# 1400m APP_MEM_LIMIT.  Parallel prefetch mode raises the default to four:
+# three prefetch jobs plus one reserved for a tap.  Watch memory and bot
+# checks when enabling it.
 _EXTRACT_CONCURRENCY = _env_int(
     "YTDLP_EXTRACT_CONCURRENCY", 4 if _PREFETCH_PARALLEL else 3
 )

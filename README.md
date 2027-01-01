@@ -113,7 +113,7 @@ pytest -m integration -v
    `YTDLP_RESERVE_COOKIES_FILE=/data/cookies-reserve.txt`,
    `YTDLP_CACHE_DIR=/data/cache`, `OWNER_TG_ID=<твой Telegram id>`,
    `CANARY_VIDEO_IDS=<2–3 стабильных video_id через запятую>`.
-   Лимит памяти приложения — `APP_MEM_LIMIT` (по умолчанию `1600m`).
+   Лимит памяти приложения — `APP_MEM_LIMIT` (по умолчанию `1400m`).
    Полный список — в `.env.example`.
 
 4. **Запуск и обновление:** `docker compose up -d --build --wait` для первой

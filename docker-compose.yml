@@ -12,7 +12,7 @@ services:
       - ./data:/data
     expose:
       - "8000"
-    mem_limit: ${APP_MEM_LIMIT:-1600m}
+    mem_limit: ${APP_MEM_LIMIT:-1400m}
     stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]

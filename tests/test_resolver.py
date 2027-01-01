@@ -501,14 +501,14 @@ class TestAvailabilityGate:
 
 
 class TestMemoryBudget:
-    """Three yt-dlp/Deno extractions must remain under the container budget."""
+    """Two yt-dlp/Deno extractions must fit the 1.4 GB VPS container."""
 
-    def test_deno_solver_heap_is_capped_in_the_image(self):
-        """Without a V8 cap one Deno process peaks around 340 MB."""
+    def test_deno_solver_heap_is_large_enough_for_the_player_cache(self):
+        """The preprocessed player cache OOMs Deno at the old 160 MB cap."""
         dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(
             encoding="utf-8"
         )
-        assert "DENO_V8_FLAGS=--max-old-space-size=160,--max-semi-space-size=1" in dockerfile
+        assert "DENO_V8_FLAGS=--max-old-space-size=384,--max-semi-space-size=4" in dockerfile
 
     def test_extraction_cap_is_three(self):
         assert resolver._EXTRACT_CONCURRENCY == 3
