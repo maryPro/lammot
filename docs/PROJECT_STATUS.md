@@ -91,6 +91,7 @@ Maintained by: Project Manager / Architect
 
 | Date | Change | Commit / PR |
 |---|---|---|
+| 2027-01-01 | CI runs the frontend tests too: a `node` job with `node --test` covers all 150 JS tests instead of none; `AGENTS.md` documents the full command | PR #60, `chore/ci-js-tests` |
 | 2027-01-01 | Railway config and EU-migration runbook removed; docs, comments and `.env.example` rewritten for the VPS; compose/Caddyfile/deploy scripts added | branch `chore/drop-railway-vps` (PR #59) |
 | 2026-12-30 | VPS resolver defaults: 384 MB Deno heap, two extraction workers, and documented cookies/canary; fixes the player-cache OOM and 10-12 s waits | `fix/deno-cache-defaults` (PR #58) |
 | 2026-11-22 | Artist page swipe/chevron close, Up next remove alignment, and artist links in Favorites/playlists (`fix-bugs-artist` worktree) | `dfc59ac` (#56) |
@@ -139,7 +140,6 @@ Maintained by: Project Manager / Architect
 - Fix `PREFETCH-001`: stale in-flight prefetch and extraction-slot contention.
 - Fix `PREFETCH-002`: concurrent cookie writes during yt-dlp extraction.
 - Reduce log noise: expected INFO must not appear as Docker `[err]`.
-- Close the JS test coverage gap in CI: run `tests/js/player-time.test.js`.
 - Decide whether to remove or wire up the unused SQLite cache tables.
 - Keep docs and this status file current after behavior changes.
 
