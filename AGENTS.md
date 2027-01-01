@@ -21,7 +21,11 @@ Lammot is a Telegram Mini App music player.
 - **Integration tests (real YouTube requests — run ONLY when explicitly requested):**
   `python -m pytest -m integration -v`
 - **Frontend JS tests (built-in Node test runner, no npm):**
-  `node --test tests/js/player-time.test.js`
+  `node --test`
+  *(Рекурсивно запускает все `tests/js/*.test.js` и `tests/audio-format.test.js` —
+  150 тестов. Аргумент-каталог (`node --test tests/js/`) на Node 24 ломается,
+  а отдельный файл, например `node --test tests/js/player-time.test.js`,
+  прогоняет только свои 34 теста.)*
 - **Local server run (requires activated `venv`):**
   `uvicorn app.main:app --env-file .env --port 8000 --reload`
 
@@ -58,7 +62,7 @@ Lammot is a Telegram Mini App music player.
 
 1. **Red:** Write a regression/feature test first (reproducing the bug or testing the new requirement). Run it and confirm it fails.
 2. **Green:** Implement the minimal clean fix/feature to make the test pass.
-3. **Regression:** Run the full non-integration suite (`/Users/mariia/lammot-main/venv/bin/python -m pytest -m "not integration" -v` and `node --test tests/js/player-time.test.js` if frontend was touched) and confirm 100% green.
+3. **Regression:** Run the full non-integration suite (`/Users/mariia/lammot-main/venv/bin/python -m pytest -m "not integration" -v` and `node --test` if frontend was touched) and confirm 100% green.
 4. **Report:** Provide a clear summary listing modified files, `git diff --stat main...HEAD`, test results, and anything left undone (with reasons).
 
 ## Definition of Done
