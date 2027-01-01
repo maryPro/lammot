@@ -20,6 +20,10 @@ Lammot is a Telegram Mini App music player.
   `/Users/mariia/lammot-main/venv/bin/python -m pytest -m "not integration" -v`
 - **Integration tests (real YouTube requests — run ONLY when explicitly requested):**
   `python -m pytest -m integration -v`
+- **Main-scenario smoke test (real server + real YouTube; run ONLY when explicitly requested):**
+  Chromium-суррогат `search → tap → play` — `E2E_BOT_TOKEN=<token> E2E_URL=http://127.0.0.1:8000 pytest -m integration tests/test_webview_smoke.py -v`
+  (нужны `pip install -r requirements-e2e.txt` и `python -m playwright install chromium`).
+  Ручной чек-лист на настоящем Telegram WebView (iOS/Android) — [docs/smoke-test.md](docs/smoke-test.md).
 - **Frontend JS tests (built-in Node test runner, no npm):**
   `node --test`
   *(Рекурсивно запускает все `tests/js/*.test.js` и `tests/audio-format.test.js` —
@@ -70,7 +74,7 @@ Lammot is a Telegram Mini App music player.
 - Regression/feature test failed before the fix and passes after.
 - All non-integration Python and JS tests are green.
 - Diff is strictly limited to approved files.
-- Manual verification of the user scenario is completed by the user.
+- Manual verification of the user scenario is completed by the user: on a real Telegram WebView follow [docs/smoke-test.md](docs/smoke-test.md).
 - Pull Request is created, CI checks pass, and changes are merged via **Squash and merge**.
 
 ## Security & Environment

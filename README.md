@@ -80,6 +80,11 @@ pytest -m "not integration" -v
 pytest -m integration -v
 ```
 
+JS-тесты фронтенда (без npm, встроенный раннер Node): `node --test`.
+
+Главный сценарий «поиск → тап → играет»: ручной чек-лист на реальном Telegram
+WebView (iOS/Android) и автотест-суррогат в Chromium — [docs/smoke-test.md](docs/smoke-test.md).
+
 Правило из плейбука остаётся: красные тесты — не коммитим.
 
 ---
