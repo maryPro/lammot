@@ -1,7 +1,7 @@
 # Lammot — Project Status
 
 Last updated: 2027-01-02
-Verified against: `main @ ad2a86a` (2027-01-01)
+Verified against: `main @ 886b528` (2027-01-02)
 Maintained by: Project Manager / Architect
 
 > Read this first for current state. Use [ARCHITECTURE.md](../ARCHITECTURE.md)
@@ -35,6 +35,7 @@ Maintained by: Project Manager / Architect
 | Resolver format availability (`RESOLVER-001`) | Developer (resolver-format-fix worktree) | Implemented, non-integration tests green; pending merge/deploy verification | Merge, rebuild so yt-dlp 2026.11.23 is installed, and play the previously failing tracks on iOS (AAC) and Android (Opus); confirm `outcome=ready`, `clients=web,default`, `itag=251/140/18`, then close RESOLVER-001 | 2026-11-25 |
 | `/status` monitoring, Phase 1 (`feat/status-phase-1`) | Developer | Implemented, 383 Python tests green; pending deploy | Deploy, add the cron line for `deploy/ops-collector.sh` on the VPS, then check `/status` as the owner (sections, buttons, copy button) and silence for a stranger; verify `data/ops/*.jsonl` grows | 2027-01-02 |
 | `/status` monitoring, Phases 2–3 (`feat/status-phase-2-3`) | Developer | Implemented, 439 Python + 150 JS tests green; pending deploy | Deploy, confirm `data/monitoring/perf.jsonl` grows after playback, the `🎵 Производительность` section shows warm/cold and p95, `▶️ Проверить сейчас` respects the hourly limit, and `data/monitoring/alerts.json` appears; confirm the host watchdog sends one message after three unhealthy samples | 2027-01-02 |
+| Launch test: 5 new tracks, headless browser (`feat/perf-new-track-test`) | Developer | Implemented, 524 Python tests green; pending deploy and manual run | Build the `perf-browser` sidecar, seed the catalog with `deploy/seed-perf-catalog.py`, press `▶️ Проверить сейчас` and confirm 5 tracks, statistics and the comparison; restart the container and confirm the history survives | 2027-01-02 |
 
 ## Known bugs
 
@@ -133,6 +134,8 @@ Maintained by: Project Manager / Architect
 
 ## Next up
 
+- Seed the launch-test catalog (`python deploy/seed-perf-catalog.py --per-category 6`), review the JSON and commit it; without a catalog the button honestly says «Каталог пуст».
+- Deploy the `perf-browser` sidecar and run the five-track test once; compare the median with the next run only when both have 5/5 successes.
 - Run the main-scenario smoke checklist [docs/smoke-test.md](smoke-test.md) on a real Telegram WebView (iOS and Android) before the next release, and record the result table in the PR.
 - Manually verify the artist feature: `Земфира` in Songs shows up to 3 artists,
   Extended shows no shelf, artist and album screens load with empty shelves

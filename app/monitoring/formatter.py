@@ -294,3 +294,263 @@ def perf_keyboard() -> Dict[str, Any]:
         ]
     }
 
+
+
+# ---------------------------------------------------------------------------
+# Performance test: the five-track run
+# ---------------------------------------------------------------------------
+_ERROR_LABELS = {
+    "source_unavailable": "Источник недоступен",
+    "bot_check": "YouTube требует проверку (bot-check)",
+    "transient": "Временная ошибка источника",
+    "resolve_timeout": "Истёк таймаут получения ссылки",
+    "track_timeout": "Истёк таймаут трека",
+    "resolve_error": "Ошибка получения ссылки",
+    "sign_error": "Ошибка подготовки ссылки",
+    "media_error": "Ошибка воспроизведения в браузере",
+    "playing_timeout": "Браузер не начал воспроизведение",
+    "no_playing_time": "Не удалось подтвердить начало воспроизведения",
+    "perf_env_unavailable": "Тестовая среда недоступна",
+    "timeout": "Истёк таймаут",
+    "http_403": "CDN отклонил запрос",
+    "http_500": "Ошибка тестовой среды",
+    "run_timeout": "Общий таймаут проверки",
+    "internal_error": "Внутренняя ошибка проверки",
+    "aborted": "Проверка прервана",
+}
+
+
+def error_label(error: Optional[str]) -> str:
+    key = str(error or "").strip()
+    if not key:
+        return "Неизвестная ошибка"
+    return _ERROR_LABELS.get(key, key)
+
+
+def _ru_number(value: Optional[float], digits: int = 1) -> str:
+    if value is None:
+        return "—"
+    return f"{float(value):.{digits}f}".replace(".", ",")
+
+
+def _seconds(ms: Optional[float]) -> str:
+    if ms is None:
+        return "—"
+    return f"{_ru_number(float(ms) / 1000.0)} сек."
+
+
+def _category(category: Optional[str]):
+    from app.monitoring.perf_stats import category_meta
+
+    return category_meta(str(category or ""))
+
+
+def _track_line(result) -> List[str]:
+    meta = _category(getattr(result, "category", ""))
+    title = getattr(result, "title", "") or meta.label
+    duration = getattr(result, "duration_seconds", None)
+    position = getattr(result, "position", 0)
+    lines = [
+        f"{position}. {meta.emoji} <b>{esc(title)}</b> · "
+        f"Продолжительность: {_duration_label(duration)}",
+    ]
+    if getattr(result, "ok", False) and getattr(result, "cache_status", "") == "cold":
+        lines.append(f"   Запуск: {_seconds(getattr(result, 'total_ms', None))} 🟢 Успешно")
+    elif getattr(result, "ok", False):
+        lines.append("   🟡 Из кэша — не холодный запуск, в статистику не входит")
+    else:
+        lines.append(
+            f"   🔴 {esc(error_label(getattr(result, 'error', None)))}"
+        )
+    return lines
+
+
+def _duration_label(seconds) -> str:
+    if seconds is None:
+        return "—"
+    total = int(round(float(seconds)))
+    return f"{total // 60}:{total % 60:02d}"
+
+
+def _status_header(status: str) -> str:
+    if status == "completed":
+        return "🟢 Проверка завершена."
+    if status == "incomplete":
+        return "🟡 Проверка завершена частично."
+    if status == "failed":
+        return "🔴 Проверка завершилась с ошибками."
+    return "🟡 Проверка выполняется."
+
+
+def _comparison_lines(comparison) -> List[str]:
+    if comparison is None:
+        return []
+    if not getattr(comparison, "comparable", False):
+        reason = getattr(comparison, "reason", "") or "разные условия проверок"
+        return ["", f"Несопоставимо: {esc(reason)}."]
+
+    lines = [
+        "",
+        "Сравнение с предыдущей проверкой (по медианам):",
+        f"Медиана в прошлой проверке: {_seconds(comparison.previous_median_ms)}",
+        f"Медиана сейчас: {_seconds(comparison.current_median_ms)}",
+    ]
+    if comparison.direction == "faster":
+        lines.append(
+            f"Результат: запуск стал быстрее на {_ru_number(abs(comparison.delta_percent or 0.0), 0)}%."
+        )
+    elif comparison.direction == "slower":
+        lines.append(
+            f"🟡 Результат: запуск стал медленнее на "
+            f"{_ru_number(abs(comparison.delta_percent or 0.0), 0)}%."
+        )
+    else:
+        lines.append("Результат: без заметных изменений.")
+    return lines
+
+
+def render_perf_done(view, tz: Optional[str] = None) -> str:
+    lines = [
+        "<b>🎵 ПРОИЗВОДИТЕЛЬНОСТЬ МУЗЫКИ</b>",
+        esc(_status_header(getattr(view, "status", ""))),
+        "",
+        "<b>Результаты запуска новых композиций</b>",
+    ]
+    for result in getattr(view, "results", []) or []:
+        lines.extend(_track_line(result))
+
+    summary = getattr(view, "summary", None)
+    warm = [
+        result
+        for result in getattr(view, "results", []) or []
+        if getattr(result, "cache_status", "") == "warm"
+    ]
+    if warm:
+        lines.append("")
+        lines.append(
+            f"⚠️ {len(warm)} трек(а) пришёл из кэша: не входит в холодную статистику."
+        )
+
+    lines.append("━━━━━━━━━━━━━━")
+    if summary is not None and getattr(summary, "success_count", 0):
+        lines.append("<b>СРЕДНЕЕ ВРЕМЯ ЗАПУСКА</b>")
+        lines.append(f"{_seconds(summary.mean_ms)}")
+        lines.append(f"Медиана: {_seconds(summary.median_ms)}")
+        lines.append(f"Самый быстрый запуск: {_seconds(summary.min_ms)}")
+        lines.append(f"Самый долгий запуск: {_seconds(summary.max_ms)}")
+        lines.append(
+            f"Успешных запусков: {summary.success_count}/"
+            f"{max(summary.attempted_count, summary.success_count)}."
+        )
+        lines.append(f"Неудачных запусков: {summary.fail_count}.")
+    else:
+        lines.append("<b>ВРЕМЯ ЗАПУСКА</b>")
+        lines.append(
+            "Не удалось определить среднее время запуска: все тесты завершились ошибкой."
+        )
+
+    finished = getattr(view, "finished_at", None) or getattr(view, "started_at", None)
+    lines.append(f"Проверено: {esc(format_time(finished, tz))}")
+    lines.extend(_comparison_lines(getattr(view, "comparison", None)))
+    return "\n".join(lines)
+
+
+def render_perf_start(view) -> str:
+    total = getattr(view, "progress_total", 0) or 5
+    estimate = getattr(view, "estimated_seconds", None)
+    estimate_text = (
+        f"около {int(estimate)} секунд" if estimate else "около минуты"
+    )
+    return "\n".join(
+        [
+            "<b>🎵 ПРОВЕРКА ПРОИЗВОДИТЕЛЬНОСТИ</b>",
+            "🟡 Началось тестирование музыкального запуска.",
+            f"Будет проверено {total} новых музыкальных композиций.",
+            f"Прогресс: 0/{total}.",
+            f"Предполагаемое время: {estimate_text}.",
+            "Сейчас выполняется подготовка первого трека.",
+        ]
+    )
+
+
+def render_perf_progress(view) -> str:
+    total = getattr(view, "progress_total", 0) or 5
+    done = getattr(view, "progress_done", 0)
+    summary = getattr(view, "summary", None)
+    lines = [
+        "<b>🎵 ТЕСТИРОВАНИЕ</b>",
+        "🟡 Проверка выполняется.",
+        f"Прогресс: {done}/{total}.",
+    ]
+    last = getattr(view, "last", None)
+    if last is not None:
+        meta = _category(getattr(last, "category", ""))
+        if getattr(last, "ok", False) and getattr(last, "cache_status", "") == "cold":
+            value = _seconds(getattr(last, "total_ms", None))
+            lines.append("Последний результат:")
+            lines.append(f"{meta.emoji} {esc(meta.label)} композиция — {value}")
+        else:
+            lines.append("Последний результат:")
+            lines.append(
+                f"{meta.emoji} {esc(meta.label)} композиция — "
+                f"🔴 {esc(error_label(getattr(last, 'error', None)))}"
+            )
+
+    if summary is not None:
+        lines.append(f"Успешных запусков: {summary.success_count}.")
+        lines.append(f"Ошибок: {summary.fail_count}.")
+
+    current = getattr(view, "current_category", None)
+    if current:
+        lines.append(f"Сейчас проверяется {_category(current).label.lower()} композиция.")
+    remaining = getattr(view, "remaining_seconds", None)
+    if remaining is not None:
+        lines.append(f"Осталось примерно {max(0, int(remaining))} секунд.")
+    return "\n".join(lines)
+
+
+def render_perf_view(view, tz: Optional[str] = None) -> str:
+    stage = getattr(view, "stage", "done")
+    if stage == "start":
+        return render_perf_start(view)
+    if stage == "progress":
+        return render_perf_progress(view)
+    return render_perf_done(view, tz)
+
+
+def render_perf_main(view, tz: Optional[str] = None, catalog: Optional[dict] = None) -> str:
+    if view is None:
+        unused = (catalog or {}).get("unused_total")
+        lines = [
+            "<b>🎵 ПРОИЗВОДИТЕЛЬНОСТЬ МУЗЫКИ</b>",
+            "",
+            "Проверок ещё не было.",
+            "Кнопка ниже запускает 5 новых композиций и измеряет время",
+            "от нажатия на трек до начала звука.",
+        ]
+        if unused is not None:
+            lines.append("")
+            lines.append(f"<i>Новых композиций в каталоге: {int(unused)}.</i>")
+        return "\n".join(lines)
+    return render_perf_done(view, tz)
+
+
+def perf_keyboard(*, running: bool = False, has_run: bool = False) -> Dict[str, Any]:
+    rows: List[List[Dict[str, Any]]] = []
+    if running:
+        rows.append([{"text": "⏳ Проверка выполняется…", "callback_data": "st:perf"}])
+    else:
+        rows.append([{"text": "▶️ Проверить сейчас", "callback_data": "st:perfrun"}])
+    if has_run:
+        rows.append([{"text": "🔧 Технические детали", "callback_data": "st:perftech"}])
+    rows.append([{"text": "⬅️ Назад", "callback_data": "st:refresh"}])
+    return {"inline_keyboard": rows}
+
+
+def perf_tech_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "⬅️ К разделу «Производительность»", "callback_data": "st:perf"}],
+            [{"text": "⬅️ Назад", "callback_data": "st:refresh"}],
+        ]
+    }

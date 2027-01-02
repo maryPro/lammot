@@ -19,6 +19,10 @@ services:
       DATABASE_PATH: /data/lammot.db
       # PO-token provider sidecar: googlevideo answers 403 without GVS tokens.
       BGUTIL_BASE_URL: ${BGUTIL_BASE_URL:-http://bgutil:4416}
+      # Empty = the manual perf test reports "environment unavailable"; the
+      # bot itself keeps working without the sidecar.
+      PERF_BROWSER_URL: ${PERF_BROWSER_URL:-http://perf-browser:8001}
+      PERF_APP_INTERNAL_URL: ${PERF_APP_INTERNAL_URL:-http://app:8000}
     volumes:
       - ./data:/data
     depends_on:
@@ -46,6 +50,30 @@ services:
     expose:
       - "4416"
     mem_limit: 512m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  perf-browser:
+    # Headless Chromium for the manual five-track launch test.  Internal only:
+    # no ports mapping, and it refuses any URL outside PERF_APP_INTERNAL_URL.
+    build:
+      context: ./deploy/perf-browser
+    restart: unless-stopped
+    environment:
+      PERF_BROWSER_PORT: "8001"
+      PERF_APP_INTERNAL_URL: ${PERF_APP_INTERNAL_URL:-http://app:8000}
+    expose:
+      - "8001"
+    mem_limit: ${PERF_BROWSER_MEM_LIMIT:-512m}
+    # Chromium crashes with the default 64 MB /dev/shm inside a container.
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }

@@ -77,7 +77,6 @@ class MonitoringConfig:
     canary_fail_streak: int = 3
     alert_cooldown: float = 3600.0
     alert_interval: float = 300.0
-    perf_min_interval: float = 3600.0
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "MonitoringConfig":
@@ -98,7 +97,6 @@ class MonitoringConfig:
             canary_fail_streak=max(1, _env_int("MONITOR_CANARY_FAIL_STREAK", 3, env)),
             alert_cooldown=max(60.0, _env_float("MONITOR_ALERT_COOLDOWN", 3600.0, env)),
             alert_interval=max(60.0, _env_float("MONITOR_ALERT_INTERVAL", 300.0, env)),
-            perf_min_interval=max(60.0, _env_float("MONITOR_PERF_MIN_INTERVAL", 3600.0, env)),
         )
 
 

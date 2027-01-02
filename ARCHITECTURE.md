@@ -676,11 +676,43 @@ a database check there could restart-loop the app while the WAL is locked.
 `/data/monitoring` (rotated by size) instead of new SQLite tables, so the
 working database and its WAL are never touched.
 
-The `🎵 Производительность` section reads `perf.jsonl`; its manual
-`▶️ Проверить сейчас` button runs the existing canary path with
-`dedicated=True` and is throttled by `MONITOR_PERF_MIN_INTERVAL` (default
-3600 s), so it never takes a tap's resolve slot and never starts a second
-yt-dlp probe by itself.
+The `🎵 Производительность` section shows the newest manual launch test;
+server-side timings from `perf.jsonl` moved behind `🔧 Технические детали`.
+
+### Launch test and the `perf-browser` sidecar
+
+`app/monitoring/perf_test.py` runs the owner-triggered check: five previously
+untested tracks, one per duration/language category, measured from the
+simulated tap to the moment the browser actually plays audio.
+
+- **Catalog** — `app/monitoring/perf_catalog.json` (or `PERF_CATALOG_PATH`),
+  seeded once by `deploy/seed-perf-catalog.py` and reviewed by the owner.
+  Tables `perf_catalog`, `perf_runs`, `perf_run_tracks` in `/data/lammot.db`
+  are additive; `perf_abort_stale_runs()` closes a run a crash left in
+  `running`.
+- **Coldness** — `resolver.get_stream_url(..., force=True, dedicated=True)`:
+  the cache is not read and the canary's own semaphore is used, so the test
+  never takes a user tap's resolve slot. A track that still comes from the
+  cache is labelled and excluded from the cold statistics.
+- **Browser** — `deploy/perf-browser/` is a separate compose service
+  (`expose` only, `PERF_BROWSER_MEM_LIMIT` default 512 MB, `shm_size` 256 MB).
+  It launches one headless Chromium, loads a minimal page with
+  `<audio autoplay src="/audio/...">` and reports `playing` with
+  `currentTime > 0`. It refuses any URL outside `PERF_APP_INTERNAL_URL`, so it
+  cannot be used as an SSRF proxy.
+- **Measurement** — the app records the cold resolve, signs a short-lived
+  `/audio` token and hands the URL to the sidecar. The browser hits the real
+  `/audio` relay, so CDN latency and byte transfer are included. Total time is
+  `playing_at - tap_started_at`; a clock disagreement between containers falls
+  back to summing the measured phases.
+- **Boundaries** — search and prefetch are not part of the metric (prefetch
+  would warm the URL before the tap), the Mini App's JS layer is bypassed, and
+  Google's own CDN cache is outside the project's control. Headless Chromium
+  has no audio device, so the test proves media playback started, not that a
+  human heard it.
+- **Failure isolation** — one run at a time (`asyncio` lock), a cooldown
+  (`PERF_RUN_COOLDOWN_SECONDS`), per-track and whole-run timeouts. A missing
+  sidecar or an empty catalog is reported as such; the bot keeps working.
 
 ---
 
