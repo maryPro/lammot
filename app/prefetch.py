@@ -324,7 +324,19 @@ class SearchPrefetcher:
                     )
                 else:
                     url, headers = await self._resolve(job.video_id, job.format)
-                self._warm(url, headers)
+                gate_remaining_ms = resolver.gate_remaining(
+                    job.video_id, job.format
+                ) * 1000
+                if gate_remaining_ms <= 0:
+                    self._warm(url, headers)
+                else:
+                    logger.info(
+                        "search_prefetch warm_deferred video_id=%s format=%s "
+                        "gate_remaining_ms=%.0f",
+                        job.video_id,
+                        job.format,
+                        gate_remaining_ms,
+                    )
                 logger.info(
                     "search_prefetch resolved video_id=%s format=%s "
                     "generation=%d queue_wait_ms=%.0f settle_ms=%.0f q_hash=%s",

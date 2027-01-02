@@ -175,6 +175,9 @@ _bot_username: Optional[str] = BOT_USERNAME
 # replace it and so importing the module does not open sockets.
 # ---------------------------------------------------------------------------
 _http_client: Optional[httpx.AsyncClient] = None
+# Optional geo-egress client for googlevideo traffic (CDN_PROXY).  Kept separate
+# from the shared Telegram Bot API client so a CDN proxy never routes bot calls.
+_cdn_http_client: Optional[httpx.AsyncClient] = None
 # Strong references to fire-and-forget CDN warm-up tasks, so the event loop
 # does not garbage-collect them before they finish.
 _warm_tasks: set[asyncio.Task] = set()
@@ -184,15 +187,33 @@ _monitor_tasks: set[asyncio.Task] = set()
 _search_prefetcher: Optional[SearchPrefetcher] = None
 
 
+def _new_http_client(proxy: Optional[str] = None) -> httpx.AsyncClient:
+    kwargs: Dict[str, Any] = {
+        "timeout": httpx.Timeout(10.0, read=60.0),
+        "follow_redirects": True,
+        "limits": httpx.Limits(max_connections=100, max_keepalive_connections=20),
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.AsyncClient(**kwargs)
+
+
 def _get_http() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(10.0, read=60.0),
-            follow_redirects=True,
-            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
-        )
+        _http_client = _new_http_client()
     return _http_client
+
+
+def _get_cdn_http() -> httpx.AsyncClient:
+    """Client for googlevideo; uses CDN_PROXY only when configured."""
+    global _cdn_http_client
+    proxy = os.getenv("CDN_PROXY", "").strip()
+    if not proxy:
+        return _get_http()
+    if _cdn_http_client is None:
+        _cdn_http_client = _new_http_client(proxy=proxy)
+    return _cdn_http_client
 
 
 async def _warm_cdn(url: str, headers: Dict[str, str]) -> bool:
@@ -210,7 +231,7 @@ async def _warm_cdn(url: str, headers: Dict[str, str]) -> bool:
         return False
     warm_headers = dict(headers)
     warm_headers["Range"] = "bytes=0-1"
-    client = _get_http()
+    client = _get_cdn_http()
     started = time.perf_counter()
     try:
         resp = await client.send(
@@ -463,7 +484,7 @@ async def _alert_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    global _bot_username, _http_client, _search_prefetcher, _monitor_config
+    global _bot_username, _http_client, _cdn_http_client, _search_prefetcher, _monitor_config
     monitor_config = monitoring_status.MonitoringConfig.from_env()
     _monitor_config = monitor_config
     # WARNING+ records become /status material; a monitoring bug never breaks
@@ -554,6 +575,9 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if _http_client is not None:
             await _http_client.aclose()
             _http_client = None
+        if _cdn_http_client is not None:
+            await _cdn_http_client.aclose()
+            _cdn_http_client = None
 
 
 app = FastAPI(
@@ -951,6 +975,7 @@ async def api_stream(
     stream_limiter.check(user.id)
     cache_label = "hit" if resolver.has_cached_stream(video_id, fmt) else "miss"
     started = time.perf_counter()
+    timings: Dict[str, Any] = {}
 
     def _record_stream(ok: bool, error: Optional[str] = None, resolve_ms: Optional[float] = None) -> None:
         monitoring_playback.record_event(
@@ -965,15 +990,29 @@ async def api_stream(
             cache=cache_label,
             ok=ok,
             error=error,
+            extract_ms=timings.get("extract_ms"),
+            gate_ms=timings.get("gate_ms"),
+            wait_ms=timings.get("wait_ms"),
+            gate_remaining_ms=timings.get("gate_remaining_ms"),
+            passes=timings.get("passes"),
+            itag=timings.get("itag"),
+            clients=timings.get("clients"),
+            outcome=timings.get("outcome"),
         )
 
     try:
         if prefetch:
             cdn_url = await run_in_threadpool(
-                resolver.get_stream_url, video_id, fmt, prefetch=True
+                resolver.get_stream_url,
+                video_id,
+                fmt,
+                prefetch=True,
+                timings=timings,
             )
         else:
-            cdn_url = await run_in_threadpool(resolver.get_stream_url, video_id, fmt)
+            cdn_url = await run_in_threadpool(
+                resolver.get_stream_url, video_id, fmt, timings=timings
+            )
     except resolver.BotCheckError:
         _record_stream(False, "bot_check")
         logger.warning(
@@ -1015,7 +1054,16 @@ async def api_stream(
 
     # The browser will ask /audio in a moment; warm DNS/TLS/keep-alive now
     # so the relay's first CDN request is faster.  Never blocks this response.
-    _schedule_cdn_warm(cdn_url, resolver.get_stream_headers(video_id, fmt))
+    # A prefetched URL may still be behind a pre-roll gate: warming it now
+    # would only get a 403, so defer that until the gate has passed.
+    if prefetch and resolver.gate_remaining(video_id, fmt) > 0:
+        logger.info(
+            "api_stream prefetch warm_deferred video_id=%s format=%s reason=gate",
+            video_id,
+            fmt,
+        )
+    else:
+        _schedule_cdn_warm(cdn_url, resolver.get_stream_headers(video_id, fmt))
 
     token = auth.sign_audio_token(AUDIO_KEY, video_id, fmt, user.id, AUDIO_LINK_TTL)
     return _ok({
@@ -1112,7 +1160,7 @@ async def audio_relay(
         raise HTTPException(status_code=416, detail="Unsupported Range header")
     forced_range = not range_header
 
-    client = _get_http()
+    client = _get_cdn_http()
     resp: Optional[httpx.Response] = None
     for attempt in (1, 2):
         resolve_started = time.perf_counter()

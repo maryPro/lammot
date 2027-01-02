@@ -274,11 +274,45 @@ def errors_keyboard(
     return {"inline_keyboard": rows}
 
 
-def render_playback(report: Report, tz: Optional[str] = None) -> str:
+def _tech_ms(value: Optional[float]) -> str:
+    if value is None:
+        return "—"
+    return f"{_ru_number(float(value), 0)} мс"
+
+
+def _tech_pass(value: Optional[int]) -> str:
+    if value is None:
+        return "—"
+    return str(value)
+
+
+def _tech_track_lines(results: Iterable[Any]) -> List[str]:
+    lines: List[str] = []
+    for result in results:
+        title = html.escape(str(getattr(result, "title", "") or "—"))
+        itag = getattr(result, "itag", None) or "—"
+        lines.append(
+            f"{getattr(result, 'position', 0)}. {title} — "
+            f"extract {_tech_ms(getattr(result, 't_extract_ms', None))} / "
+            f"gate {_tech_ms(getattr(result, 't_gate_ms', None))} / "
+            f"handoff {_tech_ms(getattr(result, 't_handoff_ms', None))} / "
+            f"playing {_tech_ms(getattr(result, 't_playing_ms', None))} / "
+            f"passes {_tech_pass(getattr(result, 'passes', None))} / "
+            f"itag {html.escape(str(itag))}"
+        )
+    return lines
+
+
+def render_playback(
+    report: Report, tz: Optional[str] = None, results: Optional[Iterable[Any]] = None
+) -> str:
     """The performance section: server-side timings, not audio in headphones."""
     section = report.section("playback")
     checks = section.checks if section else []
     text = render_section("🎵 Производительность", checks, tz=tz)
+    track_lines = _tech_track_lines(results or [])
+    if track_lines:
+        text += "\n\n<b>Разбивка по трекам</b>\n" + "\n".join(track_lines)
     note = (
         "\n\n<i>Это серверные фазы: резолв ссылки, ответ CDN и первый байт на клиент. "
         "Факт слышимости в наушниках здесь не измеряется.</i>"

@@ -98,6 +98,12 @@ class TrackResult:
     ok: bool = False
     cache_status: str = CACHE_COLD
     error: Optional[str] = None
+    t_extract_ms: Optional[float] = None
+    t_gate_ms: Optional[float] = None
+    t_wait_ms: Optional[float] = None
+    passes: Optional[int] = None
+    itag: Optional[str] = None
+    clients: Optional[str] = None
 
     @property
     def success(self) -> bool:

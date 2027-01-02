@@ -250,7 +250,15 @@ async def _handle_callback(callback: Dict[str, Any]) -> bool:
         text = formatter.render_main(report, tz=_tz())
         keyboard = formatter.main_keyboard()
     elif data == "st:perftech":
-        text = formatter.render_playback(report, tz=_tz())
+        try:
+            view = await perf_test.last_report()
+        except Exception:  # noqa: BLE001 - the section must still render
+            view = None
+        text = formatter.render_playback(
+            report,
+            tz=_tz(),
+            results=getattr(view, "results", None) if view else None,
+        )
         keyboard = formatter.perf_tech_keyboard()
     elif data == "st:db":
         section = report.section("database")

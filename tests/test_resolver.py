@@ -833,23 +833,35 @@ class TestParallelResolution:
         sleep.assert_called_once()
         assert sleep.call_args.args[0] == pytest.approx(2.0)
 
-    def test_race_starts_all_three_client_sets_together(self):
-        """All three sets must be in flight before the first one can finish."""
-        barrier = threading.Barrier(len(resolver._FAST_CLIENT_SETS), timeout=2)
+    def test_race_starts_at_most_two_extractions(self):
+        """The race never exceeds two concurrent extractions."""
+        sets = list(resolver._FAST_CLIENT_SETS)[:2]
+        barrier = threading.Barrier(2, timeout=2)
         started = []
-        started_lock = threading.Lock()
+        active = {"now": 0, "max": 0}
+        lock = threading.Lock()
 
         def fake_extract(_video_id, clients, _cookiefile=None):
-            with started_lock:
+            with lock:
                 started.append(clients)
-            barrier.wait()
-            return _FORMATS_BOTH
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            try:
+                barrier.wait()
+                return _FORMATS_18_ONLY
+            finally:
+                with lock:
+                    active["now"] -= 1
 
         with patch("app.resolver._extract_formats", side_effect=fake_extract):
-            url, _headers = resolver._resolve_parallel("dQw4w9WgXcQ", "aac")
+            url, _headers = resolver._resolve_parallel(
+                "dQw4w9WgXcQ", "aac", client_sets=tuple(resolver._FAST_CLIENT_SETS)
+            )
 
-        assert url == _FAKE_URL_140
-        assert set(started) == set(resolver._FAST_CLIENT_SETS)
+        assert url == _FAKE_URL_18
+        assert active["max"] <= 2
+        assert len(started) == 2
+        assert set(started) == set(sets)
 
     def test_all_clients_gated_beyond_the_tap_cap_fail(self):
         now = 1_800_000_000
@@ -1027,7 +1039,7 @@ class TestFastClientPath:
 
         assert url == _FAKE_URL_18
         assert resolver._TAP_FAST_CLIENTS in calls
-        assert set(calls) == set(resolver._tap_client_sets())
+        assert set(calls) <= set(resolver._tap_client_sets())
 
     def test_tap_returns_the_first_ungated_format_from_the_race(self, monkeypatch):
         monkeypatch.setattr(resolver, "_PARALLEL_RESOLVE", True)
@@ -1275,6 +1287,255 @@ class TestPrefetchExtractionPolicy:
             release.join()
 
         assert url == _FAKE_URL_251
+
+
+# ---------------------------------------------------------------------------
+# Tests: playback-latency instrumentation and path selection
+# ---------------------------------------------------------------------------
+
+class TestLatencyInstrumentation:
+    def test_timings_filled_for_serial(self):
+        timings = {}
+        with patch("app.resolver._extract_formats", return_value=_FORMATS_BOTH):
+            get_stream_url("dQw4w9WgXcQ", timings=timings)
+
+        assert timings["extract_ms"] >= 0
+        assert timings["gate_ms"] == 0
+        assert timings["gate_remaining_ms"] == 0
+        assert timings["wait_ms"] >= 0
+        assert timings["passes"] == 1
+        assert timings["itag"] == "251"
+        assert timings["clients"] == "web,default"
+        assert timings["outcome"] == "ready"
+
+    def test_timings_filled_for_parallel(self, monkeypatch):
+        monkeypatch.setattr(resolver, "_PARALLEL_RESOLVE", True)
+        timings = {}
+
+        def fake_extract(_video_id, _clients, _cookiefile=None, **_kwargs):
+            return _FORMATS_BOTH
+
+        with patch("app.resolver._extract_formats", side_effect=fake_extract):
+            get_stream_url("dQw4w9WgXcQ", timings=timings)
+
+        assert timings["extract_ms"] >= 0
+        assert timings["passes"] >= 1
+        assert timings["itag"] == "251"
+        assert timings["clients"]
+        assert timings["outcome"] == "ready"
+
+    def test_get_stream_url_parallel_flag_overrides_dedicated(self, monkeypatch):
+        monkeypatch.setattr(resolver, "_PARALLEL_RESOLVE", True)
+        calls = {}
+
+        def fake_tap(*args, **kwargs):
+            calls["tap"] = True
+            return _FAKE_URL_251, {}
+
+        def fake_serial(*args, **kwargs):
+            calls["serial"] = True
+            return _FAKE_URL_251, {}
+
+        with patch("app.resolver._resolve_tap", side_effect=fake_tap), \
+             patch("app.resolver._resolve_serial", side_effect=fake_serial):
+            get_stream_url("dQw4w9WgXcQ", force=True, dedicated=True, parallel=True)
+
+        assert calls == {"tap": True}
+
+    def test_canary_still_uses_the_serial_path(self, monkeypatch):
+        monkeypatch.setattr(resolver, "_PARALLEL_RESOLVE", True)
+        calls = {}
+
+        def fake_tap(*args, **kwargs):
+            calls["tap"] = True
+            return _FAKE_URL_251, {}
+
+        def fake_serial(*args, **kwargs):
+            calls["serial"] = True
+            return _FAKE_URL_251, {}
+
+        with patch("app.resolver._resolve_tap", side_effect=fake_tap), \
+             patch("app.resolver._resolve_serial", side_effect=fake_serial):
+            get_stream_url("dQw4w9WgXcQ", force=True, dedicated=True)
+
+        assert calls == {"serial": True}
+
+
+class TestGateAwareCache:
+    def test_prefetch_caches_a_gated_url_without_waiting(self):
+        from app.cache import cache_get
+
+        now = 1_800_000_000
+        gated = [{"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 4}]
+
+        with patch("app.resolver._extract_formats", return_value=gated), \
+             patch("time.time", return_value=now), \
+             patch("time.sleep") as sleep:
+            url = get_stream_url("dQw4w9WgXcQ", prefetch=True)
+            remaining = resolver.gate_remaining("dQw4w9WgXcQ")
+
+        assert url == _FAKE_URL_251_LATE
+        sleep.assert_not_called()
+        assert cache_get("dQw4w9WgXcQ") == _FAKE_URL_251_LATE
+        assert cache_get("dQw4w9WgXcQ:gate") == str(float(now + 4))
+        assert remaining == pytest.approx(4.0)
+
+    def test_cache_hit_waits_only_the_remaining_gate(self):
+        now = 1_800_000_000
+        gated = [{"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 4}]
+
+        with patch("app.resolver._extract_formats", return_value=gated), \
+             patch("time.time", return_value=now):
+            get_stream_url("dQw4w9WgXcQ", prefetch=True)
+
+        with patch("time.time", return_value=now), patch("time.sleep") as sleep:
+            url = get_stream_url("dQw4w9WgXcQ")
+
+        assert url == _FAKE_URL_251_LATE
+        sleep.assert_called_once()
+        assert sleep.call_args.args[0] == pytest.approx(4.0)
+
+    def test_cache_hit_with_an_expired_gate_does_not_wait(self):
+        now = 1_800_000_000
+        gated = [{"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 4}]
+        clock = [now]
+
+        with patch("app.resolver._extract_formats", return_value=gated), \
+             patch("time.time", side_effect=lambda: clock[0]):
+            get_stream_url("dQw4w9WgXcQ", prefetch=True)
+
+        clock[0] = now + 5
+        with patch("time.time", side_effect=lambda: clock[0]), patch("time.sleep") as sleep:
+            url = get_stream_url("dQw4w9WgXcQ")
+
+        assert url == _FAKE_URL_251_LATE
+        sleep.assert_not_called()
+
+    def test_cache_hit_with_a_gate_beyond_the_cap_fails_fast(self):
+        from app.cache import cache_get
+
+        now = 1_800_000_000
+        gated = [{"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 8}]
+
+        with patch("app.resolver._extract_formats", return_value=gated), \
+             patch("time.time", return_value=now):
+            get_stream_url("dQw4w9WgXcQ", prefetch=True)
+
+        with patch("time.time", return_value=now), patch("time.sleep") as sleep:
+            with pytest.raises(resolver.TransientResolveError, match="not available yet"):
+                get_stream_url("dQw4w9WgXcQ")
+
+        sleep.assert_not_called()
+        assert cache_get("dQw4w9WgXcQ:unavailable") is None
+
+
+class TestRaceSettling:
+    def test_race_returns_the_first_ungated_format_from_the_race(self):
+        def fake_extract(_video_id, _clients, _cookiefile=None):
+            return _FORMATS_BOTH
+
+        with patch("app.resolver._extract_formats", side_effect=fake_extract):
+            url, _headers = resolver._resolve_parallel(
+                "dQw4w9WgXcQ", "aac", client_sets=(("fast",), ("slow",))
+            )
+
+        assert url == _FAKE_URL_140
+
+    def test_race_settles_for_an_ungated_response(self):
+        now = 1_800_000_000
+        fast_gated = [{"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 1}]
+
+        def fake_extract(_video_id, clients, _cookiefile=None):
+            if clients == ("fast",):
+                return fast_gated
+            if clients == ("slow",):
+                time.sleep(0.05)
+                return _FORMATS_18_ONLY
+            return fast_gated
+
+        with patch("app.resolver._extract_formats", side_effect=fake_extract), \
+             patch("time.time", return_value=now):
+            url, _headers = resolver._resolve_parallel(
+                "dQw4w9WgXcQ", "aac", client_sets=(("fast",), ("slow",), ("third",))
+            )
+
+        assert url == _FAKE_URL_18
+
+    def test_gate_switch_threshold_is_half_a_second(self):
+        assert resolver._GATE_SWITCH_MIN_SAVING == pytest.approx(0.5)
+
+        now = 1_800_000_000
+        formats = [
+            {"format_id": "251", "url": _FAKE_URL_251_LATE, "available_at": now + 1.0},
+            {"format_id": "140", "url": _FAKE_URL_140, "available_at": now + 0.7},
+        ]
+        with patch("time.time", return_value=now):
+            assert resolver._select_format(formats, "opus")["format_id"] == "251"
+
+        formats[1]["available_at"] = now + 0.5
+        with patch("time.time", return_value=now):
+            assert resolver._select_format(formats, "opus")["format_id"] == "140"
+
+
+class TestClientSetsAndPlayerOptions:
+    def test_every_client_set_still_exposes_audio_only_or_muxed(self):
+        for clients in resolver._tap_client_sets() + resolver._prefetch_client_sets():
+            assert "default" in clients, clients
+        assert resolver._select_format(_FORMATS_BOTH, "opus")["format_id"] == "251"
+        assert resolver._select_format(_FORMATS_BOTH, "aac")["format_id"] == "140"
+        assert resolver._select_format(_FORMATS_18_ONLY, "opus")["format_id"] == "18"
+
+    def test_tap_client_sets_are_distinct(self):
+        sets = resolver._tap_client_sets()
+
+        assert len(sets) == len(set(sets))
+
+    def test_adfree_client_is_first_in_the_tap_race(self, monkeypatch):
+        monkeypatch.setattr(resolver, "_PARALLEL_RESOLVE", True)
+        monkeypatch.setenv("YTDLP_PLAYER_CLIENTS", "tv,default")
+        calls = []
+
+        def fake_extract(_video_id, clients, _cookiefile=None, **_kwargs):
+            calls.append(clients)
+            return _FORMATS_BOTH
+
+        assert resolver._tap_client_sets()[0] == ("tv", "default")
+        with patch("app.resolver._extract_formats", side_effect=fake_extract):
+            get_stream_url("dQw4w9WgXcQ")
+
+        assert ("tv", "default") in calls
+
+    def test_adfree_client_still_returns_251_140_18(self):
+        assert resolver._pick_format(_FORMATS_BOTH, resolver._ITAG_ORDER["opus"])["format_id"] == "251"
+        assert resolver._pick_format(_FORMATS_BOTH, resolver._ITAG_ORDER["aac"])["format_id"] == "140"
+        assert resolver._pick_format(_FORMATS_18_ONLY, (resolver._MUXED_ITAG,))["format_id"] == "18"
+
+    def test_player_skip_is_passed_only_when_configured(self, monkeypatch):
+        monkeypatch.delenv("YTDLP_PLAYER_SKIP", raising=False)
+        assert "player_skip" not in resolver._ydl_opts()["extractor_args"]["youtube"]
+
+        monkeypatch.setenv("YTDLP_PLAYER_SKIP", "webpage, configs")
+        opts = resolver._ydl_opts()
+        assert opts["extractor_args"]["youtube"]["player_skip"] == ["webpage", "configs"]
+
+    def test_formats_still_include_audio_only_with_player_skip(self, monkeypatch):
+        monkeypatch.setenv("YTDLP_PLAYER_SKIP", "webpage,configs")
+        opts = resolver._ydl_opts()
+
+        assert opts["format"] == "all"
+        assert resolver._pick_format(_FORMATS_BOTH, resolver._ITAG_ORDER["opus"])["format_id"] == "251"
+        assert resolver._pick_format(_FORMATS_BOTH, resolver._ITAG_ORDER["aac"])["format_id"] == "140"
+        assert resolver._pick_format(_FORMATS_18_ONLY, (resolver._MUXED_ITAG,))["format_id"] == "18"
+
+    def test_extraction_proxy_is_passed_to_ytdlp(self, monkeypatch):
+        monkeypatch.setenv("YTDLP_PROXY", "http://proxy.example:8080")
+
+        assert resolver._ydl_opts()["proxy"] == "http://proxy.example:8080"
+
+    def test_proxy_is_not_used_when_unset(self, monkeypatch):
+        monkeypatch.delenv("YTDLP_PROXY", raising=False)
+
+        assert "proxy" not in resolver._ydl_opts()
 
 
 # ---------------------------------------------------------------------------

@@ -359,6 +359,83 @@ async def test_previous_run_is_used_for_comparison(monkeypatch, temp_db):
     assert second.comparison.comparable is True
 
 
+async def test_default_resolve_uses_the_parallel_path(monkeypatch):
+    calls = {}
+
+    def fake_get_stream_url(video_id, fmt, **kwargs):
+        calls.update({"video_id": video_id, "fmt": fmt, **kwargs})
+        kwargs["timings"]["extract_ms"] = 1200.0
+        return "https://cdn.example/audio"
+
+    monkeypatch.setattr(resolver, "get_stream_url", fake_get_stream_url)
+
+    outcome = await perf_test._default_resolve("dQw4w9WgXcQ", "opus")
+
+    assert calls["parallel"] is True
+    assert calls["force"] is True
+    assert calls["dedicated"] is True
+    assert isinstance(outcome, perf_test.ResolveOutcome)
+    assert outcome.url == "https://cdn.example/audio"
+    assert outcome.timings["extract_ms"] == 1200.0
+
+
+async def test_perf_track_event_written(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(
+        perf_test.monitoring_playback,
+        "record_event",
+        lambda kind, **fields: recorded.append((kind, fields)),
+    )
+
+    async def resolve(_video_id, _fmt):
+        return perf_test.ResolveOutcome(
+            "https://cdn.example/audio",
+            {
+                "extract_ms": 1500.0,
+                "gate_ms": 4000.0,
+                "wait_ms": 10.0,
+                "passes": 2,
+                "itag": "251",
+                "clients": "web,default",
+            },
+        )
+
+    async def measure(_url, _timeout_ms):
+        now = time.time()
+        return MeasureResult(
+            ok=True,
+            playing_ms=500.0,
+            received_at=now,
+            playing_at=now + 0.5,
+            current_time=0.2,
+            events=("playing",),
+        )
+
+    runtime = perf_test.Runtime(
+        resolve=resolve,
+        measure=measure,
+        sign_url=lambda _video_id, _fmt: "http://app/audio/x?t=token",
+        has_cached=lambda _video_id, _fmt: False,
+    )
+    track = _catalog()[0]
+
+    result = await perf_test._measure_one(runtime, track)
+
+    assert result.ok is True
+    assert result.t_extract_ms == pytest.approx(1500.0)
+    assert result.t_gate_ms == pytest.approx(4000.0)
+    assert result.t_wait_ms == pytest.approx(10.0)
+    assert result.passes == 2
+    assert result.itag == "251"
+    assert recorded
+    kind, fields = recorded[-1]
+    assert kind == "perf_track"
+    assert fields["video_id"] == track["video_id"]
+    assert fields["t_extract_ms"] == pytest.approx(1500.0)
+    assert fields["passes"] == 2
+    assert fields["itag"] == "251"
+
+
 async def test_recover_aborts_stale_runs(monkeypatch, temp_db):
     await temp_db.perf_create_run("stuck-run", NOW.isoformat())
     perf_test.configure(

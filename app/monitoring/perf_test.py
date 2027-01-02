@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence
 
 from app import database, resolver
+from app.monitoring import playback as monitoring_playback
 from app.monitoring.perf_client import MeasureResult
 from app.monitoring.perf_stats import (
     CATEGORIES_NEEDED,
@@ -79,6 +80,14 @@ def _env_float(name: str, default: float) -> float:
 
 
 @dataclass(frozen=True)
+class ResolveOutcome:
+    """Resolved URL plus the resolver's per-track timings."""
+
+    url: str
+    timings: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class Runtime:
     pick_tracks: Optional[Callable[[], Awaitable[List[Dict[str, Any]]]]] = None
     mark_used: Optional[Callable[[Sequence[str], str], Awaitable[None]]] = None
@@ -92,7 +101,7 @@ class Runtime:
         Callable[[str], Awaitable[Optional[Dict[str, Any]]]]
     ] = None
     abort_stale: Optional[Callable[[], Awaitable[int]]] = None
-    resolve: Optional[Callable[[str, str], Awaitable[str]]] = None
+    resolve: Optional[Callable[[str, str], Awaitable[Any]]] = None
     measure: Optional[Callable[[str, int], Awaitable[MeasureResult]]] = None
     sign_url: Optional[Callable[[str, str], str]] = None
     has_cached: Callable[[str, str], bool] = resolver.has_cached_stream
@@ -150,15 +159,21 @@ class PerfView:
 _runtime: Optional[Runtime] = None
 _active: Optional[asyncio.Task] = None
 _cooldown_until: Optional[float] = None
+_last_run_id: Optional[str] = None
+_last_results: List[TrackResult] = []
 
 
 # ---------------------------------------------------------------------------
 # Wiring
 # ---------------------------------------------------------------------------
-async def _default_resolve(video_id: str, fmt: str) -> str:
-    return await asyncio.to_thread(
-        lambda: resolver.get_stream_url(video_id, fmt, force=True, dedicated=True)
+async def _default_resolve(video_id: str, fmt: str) -> ResolveOutcome:
+    timings: Dict[str, Any] = {}
+    url = await asyncio.to_thread(
+        lambda: resolver.get_stream_url(
+            video_id, fmt, force=True, dedicated=True, parallel=True, timings=timings
+        )
     )
+    return ResolveOutcome(url=url, timings=timings)
 
 
 async def _default_abort_stale() -> int:
@@ -167,8 +182,10 @@ async def _default_abort_stale() -> int:
 
 def configure(**overrides: Any) -> Runtime:
     """Install the runtime; every dependency can be replaced (tests, main.py)."""
-    global _runtime, _cooldown_until
+    global _runtime, _active, _cooldown_until, _last_run_id, _last_results
     _cooldown_until = None
+    _last_run_id = None
+    _last_results = []
     defaults: Dict[str, Any] = {
         "pick_tracks": None,
         "mark_used": None,
@@ -197,10 +214,12 @@ def configure(**overrides: Any) -> Runtime:
 
 
 def reset() -> None:
-    global _runtime, _active, _cooldown_until
+    global _runtime, _active, _cooldown_until, _last_run_id, _last_results
     _runtime = None
     _active = None
     _cooldown_until = None
+    _last_run_id = None
+    _last_results = []
 
 
 def active() -> bool:
@@ -320,6 +339,12 @@ def _failed(
     *,
     cache_status: str = "cold",
     t_resolve_ms: Optional[float] = None,
+    t_extract_ms: Optional[float] = None,
+    t_gate_ms: Optional[float] = None,
+    t_wait_ms: Optional[float] = None,
+    passes: Optional[int] = None,
+    itag: Optional[str] = None,
+    clients: Optional[str] = None,
 ) -> TrackResult:
     return TrackResult(
         position=int(track.get("position") or 0),
@@ -332,6 +357,12 @@ def _failed(
         ok=False,
         cache_status=cache_status,
         error=error,
+        t_extract_ms=t_extract_ms,
+        t_gate_ms=t_gate_ms,
+        t_wait_ms=t_wait_ms,
+        passes=passes,
+        itag=itag,
+        clients=clients,
     )
 
 
@@ -345,7 +376,66 @@ def _status_for(summary: RunSummary, plan: Sequence[Mapping[str, Any]], error: O
     return STATUS_INCOMPLETE if summary.success_count else STATUS_FAILED
 
 
-async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResult:
+def _timing_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _timing_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _timing_text(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _timing_fields(timings: Mapping[str, Any]) -> Dict[str, Any]:
+    return {
+        "t_extract_ms": _timing_number(timings.get("extract_ms")),
+        "t_gate_ms": _timing_number(timings.get("gate_ms")),
+        "t_wait_ms": _timing_number(timings.get("wait_ms")),
+        "passes": _timing_int(timings.get("passes")),
+        "itag": _timing_text(timings.get("itag")),
+        "clients": _timing_text(timings.get("clients")),
+    }
+
+
+def _track_event(result: TrackResult) -> Dict[str, Any]:
+    return {
+        "video_id": result.video_id,
+        "position": result.position,
+        "title": result.title,
+        "language": result.language,
+        "category": result.category,
+        "ok": result.ok,
+        "error": result.error,
+        "cache_status": result.cache_status,
+        "t_resolve_ms": result.t_resolve_ms,
+        "t_extract_ms": result.t_extract_ms,
+        "t_gate_ms": result.t_gate_ms,
+        "t_wait_ms": result.t_wait_ms,
+        "t_handoff_ms": result.t_handoff_ms,
+        "t_playing_ms": result.t_playing_ms,
+        "total_ms": result.total_ms,
+        "passes": result.passes,
+        "itag": result.itag,
+        "clients": result.clients,
+    }
+
+
+async def _measure_track(runtime: Runtime, track: Mapping[str, Any]) -> TrackResult:
     video_id = str(track.get("video_id") or "")
     fmt = runtime.fmt
     cache_status = "cold" if not runtime.has_cached(video_id, fmt) else "warm"
@@ -353,7 +443,7 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
     t0 = runtime.clock()
     wall0 = runtime.wall()
     try:
-        await runtime.resolve(video_id, fmt)  # type: ignore[misc]
+        resolved = await runtime.resolve(video_id, fmt)  # type: ignore[misc]
     except resolver.BotCheckError:
         return _failed(track, "bot_check", cache_status=cache_status)
     except resolver.UnavailableError:
@@ -366,12 +456,22 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
         logger.exception("perf test: resolve failed for %s", video_id)
         return _failed(track, "resolve_error", cache_status=cache_status)
 
+    if isinstance(resolved, ResolveOutcome):
+        timings: Mapping[str, Any] = resolved.timings or {}
+    else:
+        timings = {}
+    tech = _timing_fields(timings)
+
     t_resolve_ms = (runtime.clock() - t0) * 1000.0
     try:
         audio_url = runtime.sign_url(video_id, fmt)  # type: ignore[misc]
     except Exception:  # noqa: BLE001
         return _failed(
-            track, "sign_error", cache_status=cache_status, t_resolve_ms=t_resolve_ms
+            track,
+            "sign_error",
+            cache_status=cache_status,
+            t_resolve_ms=t_resolve_ms,
+            **tech,
         )
 
     try:
@@ -381,7 +481,11 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
     except Exception:  # noqa: BLE001
         logger.exception("perf test: sidecar failed for %s", video_id)
         return _failed(
-            track, "perf_env_unavailable", cache_status=cache_status, t_resolve_ms=t_resolve_ms
+            track,
+            "perf_env_unavailable",
+            cache_status=cache_status,
+            t_resolve_ms=t_resolve_ms,
+            **tech,
         )
 
     if not result.ok or result.playing_ms is None:
@@ -396,6 +500,7 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
             result.error or "media_error",
             cache_status=cache_status,
             t_resolve_ms=t_resolve_ms,
+            **tech,
         )
 
     handoff_ms: Optional[float] = None
@@ -411,7 +516,11 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
 
     if total_ms is None or total_ms <= 0:
         return _failed(
-            track, "no_playing_time", cache_status=cache_status, t_resolve_ms=t_resolve_ms
+            track,
+            "no_playing_time",
+            cache_status=cache_status,
+            t_resolve_ms=t_resolve_ms,
+            **tech,
         )
 
     return TrackResult(
@@ -428,7 +537,17 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
         ok=True,
         cache_status=cache_status,
         error=None,
+        **tech,
     )
+
+
+async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResult:
+    result = await _measure_track(runtime, track)
+    try:
+        monitoring_playback.record_event("perf_track", **_track_event(result))
+    except Exception:  # noqa: BLE001 - monitoring must never break a run
+        logger.debug("perf test: could not record the perf_track event", exc_info=True)
+    return result
 
 
 def _previous_summary(run: Optional[Mapping[str, Any]]) -> Optional[RunSummary]:
@@ -444,7 +563,7 @@ async def _run(
     notify: Callable[[PerfView], Awaitable[None]],
     view: PerfView,
 ) -> None:
-    global _active, _cooldown_until
+    global _active, _cooldown_until, _last_run_id, _last_results
 
     results: List[TrackResult] = []
     error: Optional[str] = None
@@ -531,6 +650,8 @@ async def _run(
 
         _active = None
         _cooldown_until = runtime.clock() + runtime.cooldown
+        _last_run_id = run_id
+        _last_results = list(results)
 
         try:
             await notify(view)
@@ -594,6 +715,22 @@ async def last_report() -> Optional[PerfView]:
         return None
 
     results = [track_from_row(row) for row in run.get("tracks") or []]
+    if _last_run_id == str(run.get("id") or ""):
+        recent = {result.position: result for result in _last_results}
+        results = [
+            replace(
+                result,
+                t_extract_ms=recent[result.position].t_extract_ms,
+                t_gate_ms=recent[result.position].t_gate_ms,
+                t_wait_ms=recent[result.position].t_wait_ms,
+                passes=recent[result.position].passes,
+                itag=recent[result.position].itag,
+                clients=recent[result.position].clients,
+            )
+            if result.position in recent
+            else result
+            for result in results
+        ]
     summary = RunSummary.from_row(run)
     try:
         previous = await runtime.previous_run(run["id"]) if runtime.previous_run else None
