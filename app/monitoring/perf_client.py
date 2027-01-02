@@ -41,6 +41,7 @@ class MeasureResult:
     current_time: Optional[float] = None
     events: Tuple[str, ...] = field(default_factory=tuple)
     error: Optional[str] = None
+    media_error_code: Optional[int] = None
 
 
 def _number(value: Any) -> Optional[float]:
@@ -134,6 +135,7 @@ class PerfClient:
             return MeasureResult(ok=False, error=ERROR_BAD_RESPONSE)
 
         events: Sequence[Any] = payload.get("events") or ()
+        media_error_code = payload.get("media_error_code")
         return MeasureResult(
             ok=ok,
             playing_ms=playing_ms,
@@ -142,6 +144,12 @@ class PerfClient:
             current_time=_number(payload.get("current_time")),
             events=tuple(str(item) for item in events if item),
             error=None if ok else str(error or "media_error"),
+            media_error_code=(
+                int(media_error_code)
+                if isinstance(media_error_code, (int, float))
+                and not isinstance(media_error_code, bool)
+                else None
+            ),
         )
 
     async def health(self) -> bool:
