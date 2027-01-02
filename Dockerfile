@@ -26,6 +26,20 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     # 2 GB VPS, so production keeps YTDLP_EXTRACT_CONCURRENCY=2.
     DENO_V8_FLAGS=--max-old-space-size=384,--max-semi-space-size=4
 
+# Build facts for /status. .git is not in the image (.dockerignore), so
+# deploy/deploy.sh passes these as build args; empty values become "unknown"
+# and the report says so instead of inventing a commit.
+ARG GIT_SHA=unknown
+ARG GIT_COMMIT_DATE=unknown
+ARG GIT_SUBJECT=unknown
+ARG GIT_BRANCH=unknown
+ARG BUILD_TIME=unknown
+ENV GIT_SHA=${GIT_SHA} \
+    GIT_COMMIT_DATE=${GIT_COMMIT_DATE} \
+    GIT_SUBJECT=${GIT_SUBJECT} \
+    GIT_BRANCH=${GIT_BRANCH} \
+    BUILD_TIME=${BUILD_TIME}
+
 WORKDIR /app
 
 COPY requirements.txt .

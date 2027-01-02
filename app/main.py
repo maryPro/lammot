@@ -37,6 +37,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from app import auth, artist, bot, database, radio, resolver, search
+from app.monitoring import errors as monitoring_errors
+from app.monitoring import handlers as monitoring_handlers
+from app.monitoring import health as monitoring_health
+from app.monitoring import permissions as monitoring_permissions
+from app.monitoring import status as monitoring_status
 from app.prefetch import SearchPrefetcher
 
 logger = logging.getLogger("lammot.api")
@@ -154,6 +159,8 @@ _http_client: Optional[httpx.AsyncClient] = None
 # Strong references to fire-and-forget CDN warm-up tasks, so the event loop
 # does not garbage-collect them before they finish.
 _warm_tasks: set[asyncio.Task] = set()
+# /status replies run in the background: the webhook must answer 200 fast.
+_monitor_tasks: set[asyncio.Task] = set()
 # Background prefetcher for the top search results; None when disabled.
 _search_prefetcher: Optional[SearchPrefetcher] = None
 
@@ -232,14 +239,9 @@ def _prefetch_warm(url: str, headers: Dict[str, str]) -> None:
 
 
 def _owner_tg_id() -> Optional[int]:
-    raw = os.getenv("OWNER_TG_ID", "").strip()
-    if not raw:
-        return None
-    try:
-        return int(raw)
-    except ValueError:
-        logger.warning("OWNER_TG_ID is not an integer; owner commands and alerts are disabled")
-        return None
+    """First configured owner id; OWNER_TG_IDS is the list, OWNER_TG_ID legacy."""
+    owners = sorted(monitoring_permissions.allowed_ids())
+    return owners[0] if owners else None
 
 
 def _canary_video_ids() -> List[str]:
@@ -365,6 +367,15 @@ async def _stats_loop() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     global _bot_username, _http_client, _search_prefetcher
+    monitor_config = monitoring_status.MonitoringConfig.from_env()
+    # WARNING+ records become /status material; a monitoring bug never breaks
+    # logging because JsonlHandler swallows its own errors.
+    monitoring_errors.install_handler(monitor_config.monitor_dir)
+    monitoring_handlers.configure(
+        http_getter=_get_http,
+        bot_token=BOT_TOKEN,
+        config=monitor_config,
+    )
     await database.init_db()
 
     if PUBLIC_URL:
@@ -643,6 +654,17 @@ async def healthz():
 async def health():
     """Last known resolver state; deliberately never triggers a resolve."""
     return {"ok": True, "resolver": resolver.get_state()}
+
+
+@app.get("/readyz", include_in_schema=False)
+async def readyz():
+    """
+    Readiness with a real database ping.  Deliberately separate from /healthz:
+    the compose healthcheck keeps calling /healthz, and a database check there
+    could restart-loop the app while the WAL file is locked.
+    """
+    data = await monitoring_health.readiness()
+    return JSONResponse(status_code=200 if data.get("ok") else 503, content=data)
 
 
 # ---------------------------------------------------------------------------
@@ -1258,7 +1280,7 @@ async def _process_cookies_update(command: Dict[str, Any]) -> None:
     """
     owner = _owner_tg_id()
     user_id = command.get("user_id")
-    if owner is None or user_id != owner:
+    if owner is None or not monitoring_permissions.is_allowed(user_id):
         return
 
     client = _get_http()
@@ -1399,6 +1421,12 @@ async def telegram_webhook(
         return {"ok": True}
     if not isinstance(update, dict) or not PUBLIC_URL:
         return {"ok": True}
+
+    # /status builds its report here, but in a background task: the webhook
+    # must answer 200 immediately or Telegram retries the same update.
+    monitor_task = asyncio.create_task(monitoring_handlers.handle(update))
+    _monitor_tasks.add(monitor_task)
+    monitor_task.add_done_callback(_monitor_tasks.discard)
 
     reply = bot.build_start_reply(update, PUBLIC_URL)
     if reply:

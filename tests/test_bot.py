@@ -70,3 +70,61 @@ def test_parse_cookies_command_from_text_and_caption():
 def test_other_commands_are_not_cookies():
     assert bot.parse_cookies_command(_update("/start")) is None
     assert bot.parse_cookies_command(_update("/cookies-extra")) is None
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    """Minimal stand-in for httpx.AsyncClient; records every Bot API call."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def post(self, url, json, timeout):
+        self.calls.append((url, json))
+        method = url.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return _FakeResponse({"ok": True, "result": {"username": "lammot_bot"}})
+        return _FakeResponse({"ok": True, "result": True})
+
+
+async def test_setup_subscribes_to_callback_queries():
+    client = _FakeClient()
+
+    username = await bot.setup(client, "123:abc", PUBLIC)
+
+    assert username == "lammot_bot"
+    webhook = next(payload for url, payload in client.calls if url.endswith("/setWebhook"))
+    assert webhook["allowed_updates"] == ["message", "callback_query"]
+
+
+async def test_answer_callback_query_payload():
+    client = _FakeClient()
+
+    await bot.answer_callback_query(client, "123:abc", "cb-1", text="Подожди")
+
+    url, payload = client.calls[0]
+    assert url.endswith("/answerCallbackQuery")
+    assert payload["callback_query_id"] == "cb-1"
+    assert payload["text"] == "Подожди"
+
+
+async def test_edit_message_text_payload():
+    client = _FakeClient()
+
+    await bot.edit_message_text(
+        client, "123:abc", 42, 7, "hello", reply_markup={"inline_keyboard": []}
+    )
+
+    url, payload = client.calls[0]
+    assert url.endswith("/editMessageText")
+    assert payload["chat_id"] == 42
+    assert payload["message_id"] == 7
+    assert payload["text"] == "hello"
+    assert payload["reply_markup"] == {"inline_keyboard": []}

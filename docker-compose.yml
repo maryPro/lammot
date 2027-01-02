@@ -2,7 +2,16 @@ name: lammot
 
 services:
   app:
-    build: .
+    build:
+      context: .
+      # Filled by deploy/deploy.sh; empty values reach the image as "unknown"
+      # and /status reports "build-info не передан" instead of a fake sha.
+      args:
+        GIT_SHA: ${GIT_SHA:-}
+        GIT_COMMIT_DATE: ${GIT_COMMIT_DATE:-}
+        GIT_SUBJECT: ${GIT_SUBJECT:-}
+        GIT_BRANCH: ${GIT_BRANCH:-}
+        BUILD_TIME: ${BUILD_TIME:-}
     restart: unless-stopped
     env_file: .env
     environment:

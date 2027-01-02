@@ -90,7 +90,9 @@ lammot/
 │   ├── prefetch.py      # Background worker that warms the top search results
 │   ├── radio.py         # Infinite radio queue algorithm
 │   ├── migration.py     # SQLite backup/verify CLI for volume moves (WAL-safe)
-│   └── database.py      # SQLite async operations, schema, retention
+│   ├── database.py      # SQLite async operations, schema, retention
+│   └── monitoring/      # /status: checks (PASS/WARNING/FAIL/UNKNOWN), JSONL history,
+│                        #   formatter, owner-only handlers; never imports app.main
 ├── frontend/
 │   ├── index.html       # App shell, mini-player, full-screen player, sheet, toast
 │   ├── style.css        # Design tokens, themes, accents, wallpaper, layout
@@ -133,6 +135,7 @@ lammot/
 ├── Caddyfile                    # TLS for {$DOMAIN}, streaming without buffering
 ├── deploy/
 │   ├── deploy.sh                # fetch origin/main, build, up -d, healthcheck
+│   ├── ops-collector.sh         # host cron: one ops sample per minute into data/ops
 │   └── backup.sh                # WAL-safe DB snapshot + cookies, cron-driven
 ├── requirements.txt             # runtime
 ├── requirements-dev.txt         # runtime + pytest
@@ -336,6 +339,7 @@ has no artist channel (all Extended videos).
 | `DELETE` | `/api/playlists/{playlist_id}/tracks/{video_id}` | ✓ | Remove track |
 | `POST` | `/telegram/webhook` | secret header | Bot updates from Telegram |
 | `GET` | `/healthz` | public | Liveness probe for docker compose |
+| `GET` | `/readyz` | public | Readiness: database ping + resolver age; not used by the compose healthcheck |
 | `GET` | `/health` | public | Last canary/resolver state (never resolves) |
 
 The frontend is mounted last at `/` with `StaticFiles(html=True)`.
@@ -613,7 +617,52 @@ read-only via `/api/playlists/shared/{share_token}`. Fallback:
 
 ---
 
-## 10. Current Status
+## 10. Monitoring (`/status`)
+
+`/status` is a third bot command (after `/start` and `/cookies`) served by the
+same webhook; the report is built in a background task so the webhook still
+answers 200 immediately. Only ids in `OWNER_TG_IDS` (or the legacy
+`OWNER_TG_ID`) get any reply, for the command and for every callback button.
+
+**Data sources (all read-only):**
+
+- `app/monitoring/host.py` reads `data/ops/ops-YYYYMMDD.jsonl`, written by
+  `deploy/ops-collector.sh` from host cron once a minute: `docker inspect`
+  State/RestartCount/StartedAt/Health.Log, `docker compose ps`, `/proc/stat`,
+  `/proc/meminfo`, `/proc/uptime`, `df`/`statvfs`. The container has **no**
+  Docker socket. Restarts are counted as growth of `RestartCount` inside the
+  window; cold start is `StartedAt` → first `Health.Log` entry with
+  `ExitCode: 0`; downtime is estimated from sampler gaps and non-healthy
+  samples (60 s granularity, stated in the report).
+- `database_stats.py` — file/WAL size, row counts, and `PRAGMA quick_check(1)`
+  (cached for an hour; counts every minute).
+- `storage.py` — `statvfs(/data)`, sizes of `cache/`, `backups/`, cookies and
+  monitoring files. Audio is never stored, which the report says explicitly.
+- `health.py` — `/healthz` probe, `getMe` (cached 300 s), yt-dlp version,
+  `bgutil` `/ping`; `readiness()` backs `GET /readyz`.
+- `updates.py` — build args (`GIT_SHA`, `GIT_COMMIT_DATE`, `GIT_SUBJECT`,
+  `BUILD_TIME`) and `data/deploy.json` written by `deploy/deploy.sh`.
+- `errors.py` — a logging handler appends WARNING+ records to
+  `data/monitoring/errors.jsonl`; entries are grouped by
+  `(logger, category, normalized text)` with a stable `E-xxxxxxxx` id.
+
+**Honesty rules:** every check returns `PASS | WARNING | FAIL | UNKNOWN` behind
+an `asyncio.wait_for` timeout; an exception or missing data is `UNKNOWN`, never
+a fake `PASS` and never a 500. Results are TTL-cached (process 5 s, host 30 s,
+database/storage 60 s, updates 300 s) together with their original
+`measured_at`, so the report shows when a value was measured. The canary
+state is read live and is never cached, so the latest resolver transition is
+not hidden.
+
+`/healthz` stays untouched because the compose healthcheck calls it every 30 s;
+a database check there could restart-loop the app while the WAL is locked.
+`/readyz` is separate and is not in the healthcheck. History is JSONL under
+`/data/monitoring` (rotated by size) instead of new SQLite tables, so the
+working database and its WAL are never touched.
+
+---
+
+## 11. Current Status
 
 Sprints 1–8 are complete. Post-release hardening includes:
 
