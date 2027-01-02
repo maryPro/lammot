@@ -385,6 +385,12 @@ async def _measure_one(runtime: Runtime, track: Mapping[str, Any]) -> TrackResul
         )
 
     if not result.ok or result.playing_ms is None:
+        if result.media_error_code:
+            logger.warning(
+                "perf test: browser media error %s for %s",
+                result.media_error_code,
+                video_id,
+            )
         return _failed(
             track,
             result.error or "media_error",
@@ -475,7 +481,16 @@ async def _run(
                 error = result.error
                 break
 
-            view.remaining_seconds = max(0, int(deadline - runtime.clock()))
+            view.summary = summarize(results)
+            if view.estimated_seconds and view.started_at is not None:
+                elapsed = max(
+                    0.0, (runtime.now() - view.started_at).total_seconds()
+                )
+                view.remaining_seconds = max(
+                    0, int(round(view.estimated_seconds - elapsed))
+                )
+            else:
+                view.remaining_seconds = max(0, int(deadline - runtime.clock()))
             view.stage = STAGE_PROGRESS
             await notify(replace(view, results=list(results)))
     except asyncio.CancelledError:
