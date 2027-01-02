@@ -165,8 +165,9 @@ separate cache entry per format:
   (M4A/AAC, ~128 kbps).
 - `prefer="aac"`: itag **140** first, then itag **251**.
 - itag **18** (muxed 360p MP4/AAC) is a gate-free fallback. When the audio-only
-  stream is behind a pre-roll gate and itag 18 is usable at least 1.5 s sooner,
-  the resolver returns itag 18 instead.
+  stream is behind a pre-roll gate and itag 18 is usable at least 0.5 s sooner
+  (`_GATE_SWITCH_MIN_SAVING`, env `YTDLP_GATE_SWITCH_MIN_SAVING`), the resolver
+  returns itag 18 instead.
 
 The client picks the requested format (see `frontend/audio-format.js`) and
 passes it as `?format=opus|aac`.
@@ -177,16 +178,19 @@ YouTube assigns a pre-roll gate per player response and exposes it as
 `available_at`; the CDN answers 403 before that moment. The resolver:
 
 - `_resolve_tap()` is the interactive path. It races the fast `web,default`
-  set with `("default",)` and `("web_embedded", "default")` from the start.
-  `web` contributes the muxed itag 18 that is usually gate-free; `default`
-  supplies audio-only 251/140. Every set must include `default`: since the
-  2026.10 YouTube changes, standalone `web` and `web_embedded` return only
-  muxed/SABR formats and fail with `Requested format is not available`.
-  yt-dlp downloads the player once per extraction and solves all n/sig
-  challenges in one Deno process. Format ids with an audio-track suffix
+  set with `("default",)` and `("web_embedded", "default")` as fallbacks.
+  At most two client sets are extracted at once so the race fits the VPS
+  extraction budget; the remaining sets start only when the active pair has no
+  usable format. `web` contributes the muxed itag 18 that is usually gate-free;
+  `default` supplies audio-only 251/140. Every set must include `default`:
+  since the 2026.10 YouTube changes, standalone `web` and `web_embedded`
+  return only muxed/SABR formats and fail with `Requested format is not
+  available`. yt-dlp downloads the player once per extraction and solves all
+  n/sig challenges in one Deno process. Format ids with an audio-track suffix
   (`251-0`) are matched by their leading itag. `YTDLP_PLAYER_CLIENTS`
   overrides the fast set (recommended `web,default`); `default` is appended
-  when the override omits it.
+  when the override omits it. After a player-client spike, an ad-free set can
+  be put first through this same override.
 - `_ydl_opts()` sets `format="all"` so yt-dlp does not run its own format
   selector, which fails when a client response contains only muxed/SABR
   formats. `_pick_format()` remains the only place that chooses 251 / 140 / 18.
@@ -195,10 +199,11 @@ YouTube assigns a pre-roll gate per player response and exposes it as
   pays the full analysis; later tracks only solve the new n/sig challenge.
   `_cleanup_player_cache()` keeps the newest 3 player files (~4.4 MB each) so
   the volume cannot fill up.
-- The first set that yields a usable format wins, which often avoids a long
-  gate because a different client receives an ungated duplicate. A gated fast
-  response does not delay the fallback retry: all sets start together, and the
-  race is capped by `_MAX_TAP_EXTRACT_WAIT` (12 s).
+- The first set that yields an ungated (or short-gated) format wins. A usable
+  response with a gate above `_RACE_SETTLE_GATE_MS` (500 ms) waits up to
+  `_RACE_SETTLE_MS` (env `YTDLP_RACE_SETTLE_MS`, default 250 ms) for a better
+  response from the same race. A gated fast response does not delay the
+  fallback retry; the race is capped by `_MAX_TAP_EXTRACT_WAIT` (12 s).
 - If every set is gated, the earliest gate is waited for, bounded by
   `_MAX_TAP_GATE_WAIT` (5 s; observed gates are 4-5 s). When the audio-only
   streams are gated but the muxed itag 18 is not, the resolver intentionally
@@ -208,10 +213,27 @@ YouTube assigns a pre-roll gate per player response and exposes it as
   (`YTDLP_PLAYER_CLIENTS`, default `web,default`), then one fallback pass with
   `("web_embedded", "default")` when the first pass has no format usable within
   `_MAX_AVAILABILITY_WAIT` (2 s). Cookie validation stays on a cookie-capable
-  client.
-- `_wait_until_available()` sleeps for the remaining gate. A gate longer than
-  the allowed wait raises `TransientResolveError`, not `UnavailableError`, so
-  the track is not negative-cached.
+  client. `parallel=True` explicitly selects the tap race even with
+  `dedicated=True`, which is how the five-track launch test measures the real
+  interactive path; the canary keeps `parallel=None` (serial).
+- `_wait_until_available()` sleeps for the remaining gate and returns the slept
+  seconds. A gate longer than the allowed wait raises `TransientResolveError`,
+  not `UnavailableError`, so the track is not negative-cached.
+- **Gate-aware cache** — the URL cache also stores `{key}:gate` with the
+  absolute `available_at` timestamp (same TTL as the URL; `invalidate()`
+  removes it). A cache hit waits only `max(0, available_at - now)` and fails
+  fast with `TransientResolveError` when the remainder exceeds
+  `_MAX_TAP_GATE_WAIT`. `_resolve_prefetch()` caches a gated URL without
+  waiting, and the search prefetcher skips CDN warm-up while that gate is in
+  the future. `get_stream_url(..., timings=...)` fills `extract_ms`,
+  `gate_ms`, `gate_remaining_ms`, `wait_ms` (semaphore + lock), `passes`,
+  `itag`, `clients`, `outcome` for monitoring; `api_stream` records them in
+  `stream` events.
+- **Extraction options** — `YTDLP_PLAYER_SKIP` (e.g. `webpage,configs`) is
+  passed to yt-dlp only when configured, and `YTDLP_PROXY` is passed to yt-dlp
+  only for the optional geo experiment. `CDN_PROXY` creates a separate
+  googlevideo HTTP client so `/audio` and `_warm_cdn` use the same egress
+  without routing Telegram traffic through that proxy.
 
 ### Concurrency and state
 
@@ -262,7 +284,9 @@ starts with the same `web,default` fast set, so a warm-up normally costs one
 extraction and reuses the preprocessed player cache. It enters
 `_PREFETCH_GUARD` before taking a resolve slot. A tap starts its own
 interactive request instead of joining a background warm-up, so the tap never
-waits for queued prefetch work.
+waits for queued prefetch work. Prefetch does not wait for a pre-roll gate: it
+caches the URL immediately with its `available_at`, so a later tap waits only
+the remaining gate.
 
 ---
 
@@ -650,7 +674,10 @@ answers 200 immediately. Only ids in `OWNER_TG_IDS` (or the legacy
   `data/monitoring/perf.jsonl` (5 MB × 3). The module aggregates count/ok/fail/
   timeout, avg, median, p95 (only with ≥ 20 samples) and max over a 7-day
   window, and splits `resolve_ms` into warm (`cache=hit`) and cold
-  (`cache=miss`). These are server phases; the report says so explicitly.
+  (`cache=miss`). `stream` events also carry the resolver breakdown
+  (`extract_ms`, `gate_ms`, `wait_ms`, `passes`, `itag`, `clients`, `outcome`),
+  and each five-track measurement writes a `perf_track` event. These are
+  server phases; the report says so explicitly.
 - `alerts.py` — rules for disk, database size, container restarts, failed
   deploy and a canary failure streak, with state in
   `data/monitoring/alerts.json` (per-rule `last_sent`, `count`, `active`).
@@ -677,7 +704,9 @@ a database check there could restart-loop the app while the WAL is locked.
 working database and its WAL are never touched.
 
 The `🎵 Производительность` section shows the newest manual launch test;
-server-side timings from `perf.jsonl` moved behind `🔧 Технические детали`.
+server-side timings from `perf.jsonl` moved behind `🔧 Технические детали`,
+which also shows the in-memory per-track breakdown (`extract / gate / handoff /
+playing / passes / itag`) for the latest run in the current process.
 
 ### Launch test and the `perf-browser` sidecar
 
@@ -692,8 +721,17 @@ simulated tap to the moment the browser actually plays audio.
   `running`.
 - **Coldness** — `resolver.get_stream_url(..., force=True, dedicated=True)`:
   the cache is not read and the canary's own semaphore is used, so the test
-  never takes a user tap's resolve slot. A track that still comes from the
-  cache is labelled and excluded from the cold statistics.
+  never takes a user tap's resolve slot. The test passes `parallel=True` so it
+  measures the same race as an interactive tap, not the serial canary path.
+  A track that still comes from the cache is labelled and excluded from the
+  cold statistics.
+- **Breakdown** — the resolver fills per-track timings (`extract_ms`,
+  `gate_ms`, `wait_ms`, `passes`, `itag`, `clients`). They are kept in memory
+  on `TrackResult` (not in `as_row()`), written as `perf_track` events to
+  `perf.jsonl`, and shown per track in `🔧 Технические детали` as
+  `extract / gate / handoff / playing / passes / itag`. `t_gate_ms` is the
+  pre-roll ad wait and is reported separately from the ≤3 s target
+  (`t_extract_ms + t_handoff_ms + t_playing_ms`).
 - **Browser** — `deploy/perf-browser/` is a separate compose service
   (`expose` only, `PERF_BROWSER_MEM_LIMIT` default 512 MB, `shm_size` 256 MB).
   It launches one headless Chromium, loads a minimal page with

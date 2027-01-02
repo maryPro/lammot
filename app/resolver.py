@@ -256,11 +256,6 @@ def _cleanup_player_cache(force: bool = False) -> None:
 # the audio-only stream is behind a pre-roll.
 _MUXED_ITAG = 18
 
-# When the preferred Opus stream is gated but AAC is not, prefer the immediate
-# AAC stream if it saves at least this many seconds.  AAC is playable
-# everywhere, so this trades a little bitrate for instant playback.
-_GATE_SWITCH_MIN_SAVING: float = 1.5
-
 # One lock per cache key: concurrent /api/stream and /audio requests for the
 # same track share a single yt-dlp extraction instead of racing.
 _RESOLVE_LOCKS: Dict[str, threading.Lock] = {}
@@ -280,6 +275,17 @@ def _env_float(name: str, default: float) -> float:
         return max(0.0, float(os.getenv(name, str(default))))
     except ValueError:
         return default
+
+
+# When the preferred Opus stream is gated but AAC is not, prefer the immediate
+# AAC stream if it saves at least this many seconds.  AAC is playable
+# everywhere, so this trades a little bitrate for instant playback.
+_GATE_SWITCH_MIN_SAVING: float = _env_float("YTDLP_GATE_SWITCH_MIN_SAVING", 0.5)
+
+# A usable response that still carries a pre-roll gate above this threshold
+# waits briefly for a better (often ungated) client response from the same race.
+_RACE_SETTLE_GATE_MS: float = 500.0
+_RACE_SETTLE_MS: float = _env_float("YTDLP_RACE_SETTLE_MS", 250.0)
 
 
 _RESOLVE_CONCURRENCY = _env_int(
@@ -554,6 +560,16 @@ def _ydl_opts(
         },
     }
 
+    raw_skip = os.getenv("YTDLP_PLAYER_SKIP", "").strip()
+    if raw_skip:
+        skip = [part.strip() for part in raw_skip.split(",") if part.strip()]
+        if skip:
+            opts["extractor_args"]["youtube"]["player_skip"] = skip
+
+    proxy = os.getenv("YTDLP_PROXY", "").strip()
+    if proxy:
+        opts["proxy"] = proxy
+
     # Optional persistent player/n-sig cache on the /data volume.  This is
     # deliberately opt-in: local runs and tests must not write to /data.
     cache_dir = os.getenv("YTDLP_CACHE_DIR", "").strip()
@@ -607,6 +623,68 @@ def _cache_key(video_id: str, prefer: str) -> str:
 
 def _negative_key(key: str) -> str:
     return f"{key}:unavailable"
+
+
+def _gate_key(key: str) -> str:
+    return f"{key}:gate"
+
+
+def gate_remaining(video_id: str, prefer: str = "opus") -> float:
+    """Seconds until the cached URL's pre-roll gate expires, 0 when absent."""
+    try:
+        key = _cache_key(_validate(video_id, prefer), prefer)
+    except ValueError:
+        return 0.0
+    raw = cache_get(_gate_key(key))
+    if not raw:
+        return 0.0
+    try:
+        available_at = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, available_at - time.time())
+
+
+def _wait_for_cached_gate(
+    key: str,
+    *,
+    wait: bool = True,
+    timings: Optional[dict] = None,
+) -> Tuple[float, float]:
+    """Wait the remaining pre-roll gate of a cached URL.
+
+    Returns ``(remaining_at_entry, slept)``.  A gate longer than the tap cap
+    fails fast with ``TransientResolveError`` and never marks the track dead.
+    ``wait=False`` (background prefetch) reports the remaining gate without
+    blocking.
+    """
+    raw = cache_get(_gate_key(key))
+    if not raw:
+        return 0.0, 0.0
+    try:
+        available_at = float(raw)
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+    remaining = max(0.0, available_at - time.time())
+    if remaining <= 0:
+        if timings is not None:
+            timings["gate_remaining_ms"] = 0.0
+            timings["gate_ms"] = 0.0
+        return 0.0, 0.0
+    if timings is not None:
+        timings["gate_remaining_ms"] = round(remaining * 1000.0, 1)
+        timings["gate_ms"] = 0.0
+    if not wait:
+        return remaining, 0.0
+    if remaining > _MAX_TAP_GATE_WAIT:
+        raise TransientResolveError(
+            f"Format is not available yet (available_at in {int(remaining)}s)"
+        )
+    logger.info("Resolver: waiting %.1fs for cached gate", remaining)
+    time.sleep(remaining)
+    if timings is not None:
+        timings["gate_ms"] = round(remaining * 1000.0, 1)
+    return remaining, remaining
 
 
 def _resolve_lock(key: str) -> threading.Lock:
@@ -824,6 +902,7 @@ def _resolve_serial(
     video_id: str,
     prefer: str = "opus",
     cookiefile: Optional[str] = None,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """
     Call yt-dlp to extract audio format information for *video_id*.
@@ -843,6 +922,7 @@ def _resolve_serial(
     BotCheckError, VideoUnavailableError, FormatUnavailableError,
     TransientResolveError
     """
+    record = timings if timings is not None else {}
     started = time.perf_counter()
     clients = _configured_clients()
     first_error: Optional[ResolverError] = None
@@ -889,6 +969,11 @@ def _resolve_serial(
             raise second_error
 
     if fmt is None:
+        record.update({
+            "extract_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            "passes": extract_calls,
+            "outcome": "error",
+        })
         if first_error is not None:
             raise first_error
         raise FormatUnavailableError(
@@ -896,20 +981,34 @@ def _resolve_serial(
             f"for video_id={video_id!r}"
         )
 
+    extract_ms = (time.perf_counter() - started) * 1000.0
+    gate_remaining = _gate_wait(fmt)
+    outcome = "ready" if _usable_now(fmt) else "gated"
+    record.update({
+        "extract_ms": round(extract_ms, 1),
+        "gate_ms": 0.0,
+        "gate_remaining_ms": round(gate_remaining * 1000.0, 1),
+        "passes": extract_calls,
+        "itag": str(fmt.get("format_id") or ""),
+        "clients": ",".join(clients),
+        "outcome": outcome,
+        "available_at": float(fmt.get("available_at") or 0),
+    })
     logger.info(
         "Resolver: %s outcome=%s clients=%s passes=%d formats=%d extract_ms=%.0f "
         "gate_ms=%.0f itag=%s",
         video_id,
-        "ready" if _usable_now(fmt) else "gated",
+        outcome,
         ",".join(clients),
         extract_calls,
         format_count,
-        (time.perf_counter() - started) * 1000,
-        _gate_wait(fmt) * 1000,
+        extract_ms,
+        gate_remaining * 1000,
         fmt.get("format_id"),
     )
 
-    _wait_until_available(fmt)
+    slept = _wait_until_available(fmt)
+    record["gate_ms"] = round(slept * 1000.0, 1)
 
     return _stream_url_and_headers(fmt)
 
@@ -935,52 +1034,99 @@ def _resolve_parallel(
     max_gate_wait: float = _MAX_TAP_GATE_WAIT,
     *,
     client_sets: Optional[Tuple[Tuple[str, ...], ...]] = None,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """
-    Race several client sets and return the first ungated format.
+    Race client sets and return the first good format.
 
     YouTube assigns the pre-roll gate per player response, so a different
     client often produces an ungated duplicate while the first one is still
-    gated.  We start every set at once and stop as soon as one yields a usable
-    format; if every set is gated, we merge their formats and wait for the
-    earliest gate, but never longer than *max_gate_wait*.
+    gated.  At most two client sets are extracted at once so the race fits the
+    VPS extraction budget; further sets are only started when the active pair
+    yields no usable format.  A usable format with a short remaining gate waits
+    up to ``_RACE_SETTLE_MS`` for a better response before settling.  If every
+    set is gated, the earliest gate is merged and waited for, bounded by
+    *max_gate_wait*.
 
     *client_sets* defaults to the fallback race; taps pass the combined fast
     set plus fallbacks so a gated fast response does not delay the retry.
     """
+    record = timings if timings is not None else {}
     started = time.perf_counter()
     extract_deadline = started + _MAX_TAP_EXTRACT_WAIT
+    settle_seconds = max(0.0, _RACE_SETTLE_MS / 1000.0)
+    settle_gate_limit = _RACE_SETTLE_GATE_MS / 1000.0
     formats: list[dict] = []
     errors: list[ResolverError] = []
     best: Optional[tuple[dict, str]] = None
+    candidate: Optional[tuple[dict, str, float]] = None
+    settle_deadline: Optional[float] = None
     extract_calls = 0
-    sets = client_sets or _FAST_CLIENT_SETS
+    sets = list(client_sets or _FAST_CLIENT_SETS)
+    queue = list(sets)
+    futures: dict = {}
+    pending: set = set()
 
     pool = _EXTRACT_POOL
-    futures = {
-        pool.submit(_extract_formats, video_id, clients, cookiefile): clients
-        for clients in sets
-    }
-    pending = set(futures)
+
+    def submit_next() -> None:
+        while queue and len(pending) < 2:
+            clients = queue.pop(0)
+            future = pool.submit(_extract_formats, video_id, clients, cookiefile)
+            futures[future] = clients
+            pending.add(future)
+
+    submit_next()
     try:
-        while pending:
-            remaining = extract_deadline - time.perf_counter()
+        while pending or (queue and candidate is None):
+            if not pending:
+                submit_next()
+            now = time.perf_counter()
+            limit = extract_deadline
+            if settle_deadline is not None:
+                limit = min(limit, settle_deadline)
+            remaining = limit - now
             if remaining <= 0:
-                errors.append(
-                    TransientResolveError(
-                        f"parallel extraction for {video_id!r} timed out"
+                if settle_deadline is not None and now >= settle_deadline:
+                    if candidate is not None:
+                        best = (candidate[0], candidate[1])
+                    else:
+                        errors.append(
+                            TransientResolveError(
+                                f"parallel extraction for {video_id!r} timed out"
+                            )
+                        )
+                elif candidate is not None:
+                    best = (candidate[0], candidate[1])
+                else:
+                    errors.append(
+                        TransientResolveError(
+                            f"parallel extraction for {video_id!r} timed out"
+                        )
                     )
-                )
                 break
             done, pending = wait(
                 pending, return_when=FIRST_COMPLETED, timeout=remaining
             )
             if not done:
-                errors.append(
-                    TransientResolveError(
-                        f"parallel extraction for {video_id!r} timed out"
+                now = time.perf_counter()
+                if settle_deadline is not None and now >= settle_deadline:
+                    if candidate is not None:
+                        best = (candidate[0], candidate[1])
+                    else:
+                        errors.append(
+                            TransientResolveError(
+                                f"parallel extraction for {video_id!r} timed out"
+                            )
+                        )
+                elif candidate is not None:
+                    best = (candidate[0], candidate[1])
+                else:
+                    errors.append(
+                        TransientResolveError(
+                            f"parallel extraction for {video_id!r} timed out"
+                        )
                     )
-                )
                 break
             for future in done:
                 extract_calls += 1
@@ -1000,11 +1146,26 @@ def _resolve_parallel(
                     continue
                 formats.extend(extra)
                 fmt = _select_format(extra, prefer)
-                if _usable_now(fmt):
+                if fmt is None:
+                    continue
+                gate = _gate_wait(fmt)
+                if gate <= settle_gate_limit:
                     best = (fmt, ",".join(clients))
                     break
+                if _usable_now(fmt):
+                    if candidate is None or gate < candidate[2]:
+                        candidate = (fmt, ",".join(clients), gate)
+                    if settle_deadline is None:
+                        settle_deadline = time.perf_counter() + settle_seconds
             if best is not None:
                 break
+            if candidate is not None and not pending:
+                best = (candidate[0], candidate[1])
+                break
+            if candidate is None and queue and len(pending) < 2:
+                submit_next()
+        if best is None and candidate is not None:
+            best = (candidate[0], candidate[1])
     finally:
         for future in futures:
             future.cancel()
@@ -1012,6 +1173,11 @@ def _resolve_parallel(
     if best is None:
         fmt = _select_format(formats, prefer)
         if fmt is None:
+            record.update({
+                "extract_ms": round((time.perf_counter() - started) * 1000.0, 1),
+                "passes": extract_calls,
+                "outcome": "error",
+            })
             if errors:
                 raise _pick_resolver_error(errors)
             raise FormatUnavailableError(
@@ -1021,20 +1187,34 @@ def _resolve_parallel(
         best = (fmt, "merged")
 
     fmt, winner = best
+    extract_ms = (time.perf_counter() - started) * 1000.0
+    gate_remaining = _gate_wait(fmt)
+    outcome = "ready" if _usable_now(fmt) else "gated"
+    record.update({
+        "extract_ms": round(extract_ms, 1),
+        "gate_ms": 0.0,
+        "gate_remaining_ms": round(gate_remaining * 1000.0, 1),
+        "passes": extract_calls,
+        "itag": str(fmt.get("format_id") or ""),
+        "clients": winner,
+        "outcome": outcome,
+        "available_at": float(fmt.get("available_at") or 0),
+    })
     logger.info(
         "Resolver: %s outcome=%s clients=parallel(%s) passes=%d formats=%d "
         "extract_ms=%.0f gate_ms=%.0f itag=%s",
         video_id,
-        "ready" if _usable_now(fmt) else "gated",
+        outcome,
         winner,
         extract_calls,
         len(formats),
-        (time.perf_counter() - started) * 1000,
-        _gate_wait(fmt) * 1000,
+        extract_ms,
+        gate_remaining * 1000,
         fmt.get("format_id"),
     )
 
-    _wait_until_available(fmt, max_gate_wait)
+    slept = _wait_until_available(fmt, max_gate_wait)
+    record["gate_ms"] = round(slept * 1000.0, 1)
 
     return _stream_url_and_headers(fmt)
 
@@ -1044,6 +1224,7 @@ def _resolve_tap(
     prefer: str = "opus",
     cookiefile: Optional[str] = None,
     max_gate_wait: float = _MAX_TAP_GATE_WAIT,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """
     Race the fast pass with the default-bearing fallbacks for an interactive tap.
@@ -1062,6 +1243,7 @@ def _resolve_tap(
         cookiefile,
         max_gate_wait,
         client_sets=_tap_client_sets(),
+        timings=timings,
     )
 
 
@@ -1071,16 +1253,20 @@ def _resolve_prefetch(
     cookiefile: Optional[str] = None,
     should_stop: Optional[Callable[[], bool]] = None,
     max_gate_wait: float = _MAX_TAP_GATE_WAIT,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """
     Resolve a background prefetch one client set at a time.
 
     Prefetch must never compete with a tap for extraction capacity, so it does
     not start the parallel race.  It walks the same client sets sequentially,
-    stops at the first format usable now, and only merges and waits for the
-    earliest gate when every set was gated.  ``should_stop`` is checked between
-    attempts and before any wait, so a superseded job stops starting new work.
+    stops at the first format usable now, and only merges when every set was
+    gated.  The URL is cached even when a pre-roll gate is still in the future:
+    a tap later waits only the remaining gate.  ``should_stop`` is checked
+    between attempts and before returning, so a superseded job stops starting
+    new work.
     """
+    record = timings if timings is not None else {}
     started = time.perf_counter()
     formats: list[dict] = []
     errors: list[ResolverError] = []
@@ -1113,6 +1299,11 @@ def _resolve_prefetch(
             break
 
     if fmt is None:
+        record.update({
+            "extract_ms": round((time.perf_counter() - started) * 1000.0, 1),
+            "passes": extract_calls,
+            "outcome": "error",
+        })
         if errors:
             raise _pick_resolver_error(errors)
         raise FormatUnavailableError(
@@ -1124,21 +1315,32 @@ def _resolve_prefetch(
     if not winner:
         winner = "merged"
 
+    extract_ms = (time.perf_counter() - started) * 1000.0
+    gate_remaining = _gate_wait(fmt)
+    outcome = "ready" if _usable_now(fmt) else "gated"
+    record.update({
+        "extract_ms": round(extract_ms, 1),
+        "gate_ms": 0.0,
+        "gate_remaining_ms": round(gate_remaining * 1000.0, 1),
+        "passes": extract_calls,
+        "itag": str(fmt.get("format_id") or ""),
+        "clients": winner,
+        "outcome": outcome,
+        "available_at": float(fmt.get("available_at") or 0),
+    })
     logger.info(
         "Resolver: %s outcome=%s clients=prefetch(%s) passes=%d formats=%d "
         "extract_ms=%.0f gate_ms=%.0f itag=%s",
         video_id,
-        "ready" if _usable_now(fmt) else "gated",
+        outcome,
         winner,
         extract_calls,
         len(formats),
-        (time.perf_counter() - started) * 1000,
-        _gate_wait(fmt) * 1000,
+        extract_ms,
+        gate_remaining * 1000,
         fmt.get("format_id"),
     )
 
-    _raise_if_stopped(should_stop)
-    _wait_until_available(fmt, max_gate_wait)
     _raise_if_stopped(should_stop)
 
     return _stream_url_and_headers(fmt)
@@ -1152,32 +1354,33 @@ def _resolve_via_ytdlp(
     max_gate_wait: float = _MAX_TAP_GATE_WAIT,
     prefetch: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """Dispatch to the prefetch path, the parallel race, or serial canary."""
     if prefetch:
         return _resolve_prefetch(
-            video_id, prefer, cookiefile, should_stop, max_gate_wait
+            video_id, prefer, cookiefile, should_stop, max_gate_wait, timings
         )
     if parallel and _PARALLEL_RESOLVE:
-        return _resolve_tap(video_id, prefer, cookiefile, max_gate_wait)
-    return _resolve_serial(video_id, prefer, cookiefile)
+        return _resolve_tap(video_id, prefer, cookiefile, max_gate_wait, timings)
+    return _resolve_serial(video_id, prefer, cookiefile, timings)
 
 
-def _wait_until_available(fmt: dict, max_wait: float = _MAX_AVAILABILITY_WAIT) -> None:
+def _wait_until_available(fmt: dict, max_wait: float = _MAX_AVAILABILITY_WAIT) -> float:
     """
     Wait until YouTube reports the format as available.
 
     yt-dlp exposes ``available_at`` (the pre-roll ad length): the CDN answers
     403 for the URL before that moment. Raising a new resolution does not help,
-    because every fresh URL carries a new gate.
+    because every fresh URL carries a new gate.  Returns the seconds slept.
     """
     available_at = fmt.get("available_at")
     if not available_at:
-        return
+        return 0.0
 
     wait = _gate_wait(fmt)
     if wait <= 0:
-        return
+        return 0.0
     if wait > max_wait:
         # A gate is a transient condition, not a dead video.  Raising an
         # UnavailableError here would negative-cache the track and poison the
@@ -1188,6 +1391,7 @@ def _wait_until_available(fmt: dict, max_wait: float = _MAX_AVAILABILITY_WAIT) -
 
     logger.info("Resolver: waiting %.1fs until the stream becomes available", wait)
     time.sleep(wait)
+    return wait
 
 
 def _validate(video_id: str, prefer: str) -> str:
@@ -1209,6 +1413,7 @@ def _resolve_with_accounts(
     max_gate_wait: float = _MAX_TAP_GATE_WAIT,
     prefetch: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
+    timings: Optional[dict] = None,
 ) -> Tuple[str, Dict[str, str], str]:
     """
     Try the active cookie file, then the reserve one on a bot check.
@@ -1225,6 +1430,7 @@ def _resolve_with_accounts(
             max_gate_wait=max_gate_wait,
             prefetch=prefetch,
             should_stop=should_stop,
+            timings=timings,
         )
         return url, headers, _active_account()
 
@@ -1258,6 +1464,7 @@ def _resolve_with_accounts(
                 max_gate_wait=max_gate_wait,
                 prefetch=prefetch,
                 should_stop=should_stop,
+                timings=timings,
             )
         except BotCheckError as exc:
             last_bot_check = exc
@@ -1283,6 +1490,7 @@ def _resolve_with_accounts(
         max_gate_wait=max_gate_wait,
         prefetch=prefetch,
         should_stop=should_stop,
+        timings=timings,
     )
     return url, headers, active
 
@@ -1299,6 +1507,8 @@ def get_stream_url(
     dedicated: bool = False,
     prefetch: bool = False,
     should_stop: Optional[Callable[[], bool]] = None,
+    parallel: Optional[bool] = None,
+    timings: Optional[dict] = None,
 ) -> str:
     """
     Return a direct HTTPS audio CDN URL for a YouTube video.
@@ -1343,6 +1553,31 @@ def get_stream_url(
     """
     video_id = _validate(video_id, prefer)
     key = _cache_key(video_id, prefer)
+    record = timings if timings is not None else {}
+    record.update({
+        "extract_ms": 0.0,
+        "gate_ms": 0.0,
+        "gate_remaining_ms": 0.0,
+        "wait_ms": 0.0,
+        "passes": 0,
+        "outcome": "unknown",
+    })
+
+    def _serve_cache(cached_url: str, *, wait_ms: float = 0.0) -> str:
+        try:
+            _wait_for_cached_gate(key, wait=not prefetch, timings=record)
+        except TransientResolveError:
+            record["outcome"] = "error"
+            raise
+        record.update({
+            "extract_ms": 0.0,
+            "wait_ms": round(wait_ms, 1),
+            "passes": 0,
+            "itag": None,
+            "clients": "cache",
+            "outcome": "cache_hit",
+        })
+        return cached_url
 
     if not force:
         negative = cache_get(_negative_key(key))
@@ -1354,7 +1589,7 @@ def get_stream_url(
         if cached is not None:
             _inc("cache_hits")
             logger.debug("Resolver: cache hit for %s", key)
-            return cached
+            return _serve_cache(cached)
 
         # A cached URL is still playable after the cookies died, so only
         # block calls that would need a fresh yt-dlp extraction.
@@ -1362,6 +1597,7 @@ def get_stream_url(
             raise BotCheckError("YouTube bot check is active; resolver paused")
 
     # --- Cache miss: resolve once per key, even under concurrent requests ---
+    wait_started = time.perf_counter()
     with ExitStack() as stack:
         # A prefetch waits for the guard before it takes a resolve slot, so it
         # can never occupy the slot a tap would use.
@@ -1391,7 +1627,9 @@ def get_stream_url(
             if cached is not None:
                 _inc("cache_hits")
                 logger.debug("Resolver: cache filled while waiting for %s", key)
-                return cached
+                return _serve_cache(
+                    cached, wait_ms=(time.perf_counter() - wait_started) * 1000.0
+                )
             if _bot_check_active():
                 raise BotCheckError("YouTube bot check is active; resolver paused")
 
@@ -1399,25 +1637,32 @@ def get_stream_url(
         _raise_if_stopped(should_stop)
         semaphore = _CANARY_SEMAPHORE if dedicated else _RESOLVE_SEMAPHORE
         stack.enter_context(semaphore)
+        record["wait_ms"] = round(
+            (time.perf_counter() - wait_started) * 1000.0, 1
+        )
         _pace_resolve()
         _raise_if_stopped(should_stop)
+        use_parallel = (not dedicated) if parallel is None else parallel
         try:
             stream_url, headers, _account = _resolve_with_accounts(
                 video_id,
                 prefer,
                 cookiefile,
-                parallel=not dedicated,
+                parallel=use_parallel,
                 max_gate_wait=_MAX_TAP_GATE_WAIT,
                 prefetch=prefetch,
                 should_stop=should_stop,
+                timings=record,
             )
         except UnavailableError as exc:
+            record["outcome"] = "error"
             if not force:
                 kind = "video" if isinstance(exc, VideoUnavailableError) else "format"
                 cache_set(_negative_key(key), kind, ttl=_NEGATIVE_TTL)
             _record_failure(exc)
             raise
         except (BotCheckError, TransientResolveError) as exc:
+            record["outcome"] = "error"
             _record_failure(exc)
             raise
 
@@ -1425,14 +1670,20 @@ def get_stream_url(
             # A superseded job must not populate the cache after cancellation.
             _raise_if_stopped(should_stop)
 
+        try:
+            available_at = float(record.get("available_at") or 0.0)
+        except (TypeError, ValueError):
+            available_at = 0.0
         ttl = _ttl_for_url(stream_url)
         if ttl > 0:
             cache_set(key, stream_url, ttl=ttl)
             cache_set(f"{key}:headers", json.dumps(headers), ttl=ttl)
+            cache_set(_gate_key(key), str(available_at), ttl=ttl)
             logger.info(
                 "Resolver: cached stream URL for %s (TTL=%ds)", key, int(ttl)
             )
         else:
+            cache_delete(_gate_key(key))
             logger.info("Resolver: not caching %s (URL expires too soon)", key)
         _record_success()
 
@@ -1470,6 +1721,7 @@ def invalidate(video_id: str, prefer: str = "opus") -> None:
     key = _cache_key(video_id, prefer)
     cache_delete(key)
     cache_delete(f"{key}:headers")
+    cache_delete(_gate_key(key))
     cache_delete(_negative_key(key))
 
 

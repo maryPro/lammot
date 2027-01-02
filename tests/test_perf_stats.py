@@ -180,3 +180,29 @@ def test_summary_from_plain_dict_matches_dataclass():
         }
     )
     assert summary.success_rate == pytest.approx(1.0)
+
+
+def test_tech_fields_are_not_persisted_in_the_row():
+    result = TrackResult(
+        position=1,
+        video_id="vid0aaaaaaa",
+        title="Song",
+        language="en",
+        category="en_2_3",
+        duration_seconds=150,
+        t_extract_ms=1200.0,
+        t_gate_ms=4000.0,
+        t_wait_ms=10.0,
+        passes=2,
+        itag="251",
+        clients="web,default",
+        total_ms=2400.0,
+        ok=True,
+    )
+
+    row = result.as_row()
+
+    assert "t_extract_ms" not in row
+    assert "t_gate_ms" not in row
+    assert "passes" not in row
+    assert "itag" not in row

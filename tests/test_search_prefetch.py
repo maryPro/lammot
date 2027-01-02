@@ -453,6 +453,28 @@ async def test_same_signature_is_allowed_after_dedupe_window():
 
 
 # ------------------------------------------------ parallel prefetch workers
+async def test_prefetch_does_not_warm_the_cdn_before_the_gate():
+    from app.cache import cache_clear, cache_set
+
+    cache_clear()
+    warmed = []
+
+    async def resolve(video_id, fmt, should_stop=None):
+        cache_set(f"{video_id}:gate", str(time.time() + 5), ttl=60)
+        return "https://cdn.example/audio", {}
+
+    prefetcher = _prefetcher(resolve, lambda url, headers: warmed.append(url))
+    await prefetcher.start()
+    try:
+        prefetcher.enqueue_results(_results(VID), "opus")
+        await asyncio.wait_for(prefetcher._queue.join(), 1)
+    finally:
+        await prefetcher.stop()
+        cache_clear()
+
+    assert warmed == []
+
+
 async def test_parallel_workers_start_three_tasks():
     async def resolve(video_id, fmt, should_stop=None):
         return "https://cdn.example/audio", {}

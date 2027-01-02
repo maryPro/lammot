@@ -13,7 +13,7 @@ import json
 import re
 import time
 import urllib.parse
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -280,7 +280,7 @@ async def test_stream_returns_signed_same_origin_link(client, headers):
     assert data["video_id"] == VID and data["format"] == "opus"
     assert data["stream_url"].startswith(f"/audio/{VID}?t=opus.123456.")
     assert "googlevideo" not in data["stream_url"]  # CDN URL never reaches the client
-    m.assert_called_once_with(VID, "opus")
+    m.assert_called_once_with(VID, "opus", timings=ANY)
 
 
 async def test_stream_reports_server_timing(client, headers):
@@ -294,14 +294,24 @@ async def test_stream_aac_format(client, headers):
     with patch("app.main.resolver.get_stream_url", return_value=CDN_URL) as m:
         r = await client.get(f"/api/stream/{VID}?format=aac", headers=headers)
     assert r.json()["data"]["format"] == "aac"
-    m.assert_called_once_with(VID, "aac")
+    m.assert_called_once_with(VID, "aac", timings=ANY)
 
 
 async def test_stream_prefetch_flag_reaches_the_resolver(client, headers):
     with patch("app.main.resolver.get_stream_url", return_value=CDN_URL) as m:
         r = await client.get(f"/api/stream/{VID}?prefetch=1", headers=headers)
     assert r.status_code == 200
-    m.assert_called_once_with(VID, "opus", prefetch=True)
+    m.assert_called_once_with(VID, "opus", prefetch=True, timings=ANY)
+
+
+async def test_prefetch_does_not_warm_the_cdn_before_the_gate(client, headers, monkeypatch):
+    monkeypatch.setattr(main.resolver, "gate_remaining", lambda _vid, _fmt: 4.0)
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main._schedule_cdn_warm") as warm:
+        r = await client.get(f"/api/stream/{VID}?prefetch=1", headers=headers)
+
+    assert r.status_code == 200
+    warm.assert_not_called()
 
 
 async def test_stream_rejects_invalid_video_id(client, headers):
@@ -919,6 +929,36 @@ async def test_warm_cdn_records_a_perf_event(cdn):
     assert args[0] == "cdn_warm"
     assert kwargs["status"] == 206
     assert kwargs["ok"] is True
+
+
+async def test_cdn_proxy_is_used_for_relay(monkeypatch):
+    monkeypatch.setenv("CDN_PROXY", "http://proxy.example:3128")
+    monkeypatch.setattr(main, "_cdn_http_client", None)
+    created = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+
+        async def aclose(self):
+            pass
+
+    with patch("app.main.httpx.AsyncClient", FakeClient):
+        client = main._get_cdn_http()
+
+    assert isinstance(client, FakeClient)
+    assert created["proxy"] == "http://proxy.example:3128"
+
+
+async def test_warm_cdn_uses_the_cdn_client(cdn, monkeypatch):
+    seen, answers = cdn
+    answers.append((206, {"content-type": "audio/webm"}, b"X"))
+    fake_client = main._get_http()
+    with patch("app.main._get_cdn_http", return_value=fake_client) as getter:
+        await main._warm_cdn(CDN_URL, {})
+
+    getter.assert_called_once()
+    assert len(seen) == 1
 
 
 async def test_canary_records_a_perf_event(client, monkeypatch):

@@ -271,6 +271,50 @@ def test_unknown_error_has_a_russian_label():
     assert "bot-check" in text
 
 
+def test_tech_details_show_breakdown():
+    from app.monitoring.types import CheckResult, Report, Section, Status
+
+    tracks = _tracks()
+    tracks[0] = TrackResult(
+        position=1,
+        video_id=tracks[0].video_id,
+        title=tracks[0].title,
+        language="en",
+        category="en_2_3",
+        duration_seconds=150,
+        t_resolve_ms=5710.0,
+        t_extract_ms=1200.0,
+        t_gate_ms=4000.0,
+        t_handoff_ms=10.0,
+        t_playing_ms=500.0,
+        total_ms=5710.0,
+        ok=True,
+        cache_status="cold",
+        passes=2,
+        itag="251",
+    )
+    report = Report(
+        generated_at=NOW,
+        sections=[
+            Section(
+                "playback",
+                "🎵 Производительность",
+                [CheckResult("playback.last", Status.PASS, "последний первый байт 250 мс", measured_at=NOW)],
+            )
+        ],
+    )
+
+    text = formatter.render_playback(report, results=tracks)
+
+    assert "Разбивка по трекам" in text
+    assert "extract 1200 мс" in text
+    assert "gate 4000 мс" in text
+    assert "handoff 10 мс" in text
+    assert "playing 500 мс" in text
+    assert "passes 2" in text
+    assert "itag 251" in text
+
+
 def test_keyboards_have_the_expected_buttons():
     idle = formatter.perf_keyboard(running=False, has_run=True)
     data = [button["callback_data"] for row in idle["inline_keyboard"] for button in row]
