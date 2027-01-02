@@ -1,0 +1,283 @@
+"""
+app/monitoring/formatter.py — HTML rendering, pagination and keyboards.
+
+Telegram rejects messages longer than 4096 characters and parses HTML, so
+every value that came from a log, an env var or a filename is escaped here.
+Pagination splits on line boundaries and never drops text.
+"""
+
+from __future__ import annotations
+
+import html
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from app.monitoring.host import human_duration
+from app.monitoring.types import CheckResult, Report, Status
+
+MESSAGE_LIMIT = 4096
+DEFAULT_TZ = "Europe/Berlin"
+
+_MAIN_KEYS = (
+    "bot.summary",
+    "server.summary",
+    "db.summary",
+    "music.summary",
+    "playback.last",
+    "updates.summary",
+    "errors.summary",
+    "tests.last",
+)
+
+_LABELS = {
+    "bot.summary": "Бот",
+    "server.summary": "Сервер",
+    "db.summary": "База",
+    "music.summary": "Музыка",
+    "playback.last": "Играет",
+    "updates.summary": "Обновления",
+    "errors.summary": "Ошибки 24ч",
+    "tests.last": "Автотесты",
+}
+
+_GROUP_LABELS = {
+    "bot": "бот",
+    "server": "сервер",
+    "database": "база",
+    "music": "музыка",
+    "playback": "скорость",
+    "errors": "ошибки",
+    "updates": "обновления",
+    "tests": "тесты",
+}
+
+
+def _tz(name: Optional[str]) -> ZoneInfo:
+    try:
+        return ZoneInfo(name or DEFAULT_TZ)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def format_time(value: Optional[datetime], tz: Optional[str] = None) -> str:
+    if value is None:
+        return "—"
+    return value.astimezone(_tz(tz)).strftime("%H:%M:%S %Z")
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    return human_duration(seconds)
+
+
+def esc(value: Any) -> str:
+    return html.escape(str(value), quote=False)
+
+
+def _status_line(check: CheckResult) -> str:
+    emoji = Status(check.status).emoji
+    value = f" {esc(check.value)}" if check.value else ""
+    detail = f" — {esc(check.detail)}" if check.detail else ""
+    return f"{emoji} <b>{esc(check.key)}</b>{value}{detail}"
+
+
+def render_main(report: Report, tz: Optional[str] = None) -> str:
+    status = report.status
+    measured = [check.measured_at for check in report.checks]
+    if measured:
+        oldest = min(measured)
+        newest = max(measured)
+        if oldest == newest:
+            checked = esc(format_time(newest, tz))
+        else:
+            checked = f"{esc(format_time(oldest, tz))} – {esc(format_time(newest, tz))}"
+    else:
+        checked = esc(format_time(report.generated_at, tz))
+    lines = [
+        f"{status.emoji} <b>Lammot</b> — {esc(status.label)}",
+        f"Проверено: {checked}",
+        "",
+    ]
+    for key in _MAIN_KEYS:
+        check = report.find(key)
+        label = _LABELS.get(key, key)
+        if check is None:
+            lines.append(f"{label}: ⚪ нет данных")
+            continue
+        emoji = Status(check.status).emoji
+        value = esc(check.value or check.detail or Status(check.status).label)
+        lines.append(f"{label}: {emoji} {value}")
+
+    groups = [
+        f"{_GROUP_LABELS.get(section.key, section.key)} {section.status.emoji}"
+        for section in report.sections
+        if section.key in _GROUP_LABELS
+    ]
+    if groups:
+        lines.append("")
+        lines.append("Группы: " + ", ".join(groups))
+
+    lines.append("")
+    lines.append(f"ИТОГ: {status.emoji} {esc(_overall_text(status))}")
+    reasons = _reasons(report)
+    if reasons:
+        lines.append("· " + "; ".join(reasons))
+    return "\n".join(lines)
+
+
+def _overall_text(status: Status) -> str:
+    if status is Status.PASS:
+        return "ВСЁ В НОРМЕ"
+    if status is Status.WARNING:
+        return "ЕСТЬ ПРЕДУПРЕЖДЕНИЯ"
+    if status is Status.FAIL:
+        return "ЕСТЬ ПРОБЛЕМЫ"
+    return "НЕДОСТАТОЧНО ДАННЫХ"
+
+
+def _reasons(report: Report, limit: int = 3) -> List[str]:
+    reasons: List[str] = []
+    for check in report.checks:
+        if Status(check.status) is Status.PASS:
+            continue
+        piece = check.value or check.detail or check.key
+        reasons.append(f"{check.key}: {esc(piece)}")
+        if len(reasons) >= limit:
+            break
+    return reasons
+
+
+def render_section(title: str, checks: Iterable[CheckResult], tz: Optional[str] = None) -> str:
+    items = list(checks)
+    lines = [f"<b>{esc(title)}</b>", ""]
+    if not items:
+        lines.append("⚪ нет данных")
+    for check in items:
+        lines.append(_status_line(check))
+        if check.source:
+            lines.append(f"   <i>источник: {esc(check.source)}</i>")
+        if check.link:
+            lines.append(f'   <a href="{esc(check.link)}">{esc(check.link)}</a>')
+        lines.append("")
+    if items:
+        lines.append(f"Проверено: {esc(format_time(items[0].measured_at, tz))}")
+    return "\n".join(lines).strip()
+
+
+def render_errors(groups: List[Dict[str, Any]], tz: Optional[str] = None) -> str:
+    lines = ["<b>📋 Ошибки за последние 24 часа</b>", ""]
+    if not groups:
+        lines.append("За последние 24 часа ошибок не обнаружено (проверено 24 ч).")
+        return "\n".join(lines)
+    for group in groups:
+        count = int(group.get("count") or 1)
+        lines.append(
+            f"<b>{esc(group.get('fingerprint'))}</b> · {count}× · {esc(group.get('title'))}"
+        )
+        lines.append(f"   время: {esc(group.get('last_seen'))}")
+        lines.append(f"   источник: {esc(group.get('logger'))}")
+        lines.append(f"   что значит: {esc(group.get('explanation'))}")
+        lines.append(f"   влияние: {esc(group.get('impact'))}")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
+def error_copy_text(group: Dict[str, Any]) -> str:
+    text = "\n".join(
+        [
+            f"{group.get('fingerprint')} · {group.get('count')}× · {group.get('category')}",
+            f"уровень: {group.get('level')}",
+            f"время: {group.get('last_seen')}",
+            f"название: {group.get('title')}",
+            f"техническая причина: {group.get('sample_message')}",
+            f"описание: {group.get('explanation')}",
+            f"влияние: {group.get('impact')}",
+            f"источник: {group.get('logger')}",
+        ]
+    )
+    # copy_text accepts 1–256 characters in the Bot API.
+    return text[:256]
+
+
+def paginate(text: str, limit: int = MESSAGE_LIMIT) -> List[str]:
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    if len(text) <= limit:
+        return [text]
+    pages: List[str] = []
+    current: List[str] = []
+    current_len = 0
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                pages.append("".join(current))
+                current, current_len = [], 0
+            pages.append(line[:limit])
+            line = line[limit:]
+        if current_len + len(line) > limit:
+            pages.append("".join(current))
+            current, current_len = [], 0
+        current.append(line)
+        current_len += len(line)
+    if current:
+        pages.append("".join(current))
+    return [page for page in pages if page]
+
+
+def main_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Обновить", "callback_data": "st:refresh"},
+                {"text": "🎵 Производительность", "callback_data": "st:perf"},
+            ],
+            [
+                {"text": "🗄 База", "callback_data": "st:db"},
+                {"text": "📋 Ошибки", "callback_data": "st:err:0"},
+            ],
+            [
+                {"text": "📦 Обновление", "callback_data": "st:upd"},
+                {"text": "🖥 Сервер", "callback_data": "st:srv"},
+            ],
+        ]
+    }
+
+
+def back_keyboard(extra_rows: Optional[List[List[Dict[str, Any]]]] = None) -> Dict[str, Any]:
+    rows: List[List[Dict[str, Any]]] = list(extra_rows or [])
+    rows.append([{"text": "⬅️ Назад", "callback_data": "st:refresh"}])
+    return {"inline_keyboard": rows}
+
+
+def errors_keyboard(
+    groups: List[Dict[str, Any]], *, page: int = 0, pages: int = 1
+) -> Dict[str, Any]:
+    rows: List[List[Dict[str, Any]]] = []
+    for group in groups:
+        rows.append(
+            [
+                {
+                    "text": f"📋 {group.get('fingerprint')}",
+                    "copy_text": {"text": error_copy_text(group)},
+                }
+            ]
+        )
+    if pages > 1:
+        nav: List[Dict[str, Any]] = []
+        if page > 0:
+            nav.append({"text": "◀️", "callback_data": f"st:err:{page - 1}"})
+        nav.append({"text": f"{page + 1}/{pages}", "callback_data": "st:err:0"})
+        if page + 1 < pages:
+            nav.append({"text": "▶️", "callback_data": f"st:err:{page + 1}"})
+        rows.append(nav)
+    rows.append([{"text": "⬅️ Назад", "callback_data": "st:refresh"}])
+    return {"inline_keyboard": rows}
+
+
+def render_playback_placeholder() -> str:
+    return (
+        "<b>🎵 Производительность</b>\n\n"
+        "Раздел появится после Phase 2: тайминги резолва, CDN и первого байта "
+        "из существующих логов, cold/warm start и история за 7 дней.\n\n"
+        "Сейчас доступны: главный экран, сервер, база, ошибки и обновление."
+    )

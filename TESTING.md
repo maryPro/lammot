@@ -138,7 +138,7 @@ docker compose logs --tail=200 app 2>&1 | grep -E "webhook|menu button|Started s
 
 | Проверка | Тип | Команда | Успех | При ошибке |
 |---|---|---|---|---|
-| Python unit/contract | unit + API + БД (ASGI-клиент, без сети) | `./venv/bin/python -m pytest -m "not integration" -q` | `287 passed, 3–4 deselected` (число растёт) | разобрать упавший тест, не коммитить; в CI — блокирует merge |
+| Python unit/contract | unit + API + БД (ASGI-клиент, без сети) | `./venv/bin/python -m pytest -m "not integration" -q` | `383 passed, 3–4 deselected` (число растёт) | разобрать упавший тест, не коммитить; в CI — блокирует merge |
 | JS-логика фронтенда | unit (встроенный раннер Node, без npm) | `node --test` | `150 pass, 0 fail` | то же; в CI job `node` |
 | Интеграционные (настоящий YouTube Music) | integration | `./venv/bin/python -m pytest -m integration -v` | только по явному запросу; 3 теста `tests/test_search.py` + smoke | не в CI; ошибки сети/YouTube не считаются регрессией, смотреть текст |
 | **Главный тест**: поиск → тап → играет | e2e-суррогат (Chromium + живой сервер) | см. ниже `tests/test_webview_smoke.py` | `1 passed` за ~13 с | блокирует релиз: значит на проде не играет |
@@ -286,3 +286,72 @@ E2E_URL="https://<DOMAIN>" E2E_QUERY="Земфира" E2E_TIMEOUT=90 \
 - `bgutil` без healthcheck: его падение видно по `docker compose ps` и по `cdn_warm status=403`/`Audio: CDN answered 403` в логах приложения.
 - Cookies YouTube живут ограниченное время (ротация сессии Google); их протухание видно как `Resolver` bot check / `canary_cdn_blocked` и требует нового `/cookies` от владельца.
 - Проверки «снаружи» (`curl https://<DOMAIN>/...`) выполняются с машины агента; если у машины нет доступа в интернет/к домену — использовать `curl` изнутри контейнера или на сервере.
+
+---
+
+## 10. Мониторинг: `/status` и host-коллектор
+
+`/status` отвечает только владельцу (id из `OWNER_TG_IDS`, fallback —
+`OWNER_TG_ID`) через тот же webhook, что и `/start`. Отчёт собирается в фоне:
+webhook отвечает 200 сразу, тяжёлые проверки идут в `asyncio.create_task`.
+
+### Источники данных (всё read-only)
+
+| Раздел | Источник | Что проверяется |
+|---|---|---|
+| Бот | `/healthz`, `getMe` (кэш 5 мин), `data/ops/*.jsonl` | отвечает ли приложение, uptime контейнера, рестарты 24 ч, cold start |
+| Сервер | `data/ops/ops-YYYYMMDD.jsonl` | CPU, RAM, диск, uptime хоста, недоступность по пропускам сэмплов |
+| База | `PRAGMA quick_check(1)` (раз в час), файл и WAL | целостность, размер, counts (users/favorites/playlists/playlist_tracks) |
+| Хранилище | `os.statvfs(/data)`, размеры каталогов | свободное место, `cache/`, `backups/`, cookies, monitoring; «аудио не хранится» |
+| Музыка | состояние резолвера, canary, версия yt-dlp, `bgutil /ping` | `bot_check`/`degraded`, свежесть canary, PO-провайдер |
+| Ошибки | `data/monitoring/errors.jsonl` | WARNING+ из логов за 24 ч, группировка, `E-xxxxxxxx` |
+| Обновление | build args образа, `data/deploy.json` | commit в образе, дата/результат деплоя, ссылки commit/PR |
+
+Правила: проверка с таймаутом (`MONITOR_CHECK_TIMEOUT`, по умолчанию 2 с);
+исключение/нет данных → `UNKNOWN`, а не `PASS`; кэш TTL (процесс 5 с, host
+30 с, БД и хранилище 60 с, обновления 300 с) хранит исходное `measured_at`;
+состояние canary читается без кэша. `/healthz` не менялся: на нём висит compose healthcheck.
+`/readyz` — отдельный endpoint с пингом БД, в healthcheck не входит.
+
+### Host-коллектор (обязателен для раздела «Сервер»)
+
+В контейнере нет Docker-сокета. На хосте от root:
+
+```bash
+crontab -e
+# раз в минуту:
+* * * * * cd /opt/lammot && ./deploy/ops-collector.sh
+```
+
+Скрипт пишет `data/ops/ops-YYYYMMDD.jsonl` (строка = один сэмпл: `ts`, `host`,
+`container` с `RestartCount`/`StartedAt`/`Health.Log`, `containers` из
+`docker compose ps`), ставит файлу права `644`, каталогу `755` и удаляет
+сэмплы старше 7 дней. Нужен `python3` (есть на Ubuntu 24.04). Пропуски сэмплов
+≥ 3 интервалов дают WARNING «коллектор не работает?».
+
+Альтернатива cron на systemd-хосте (unit-файлов в репозитории нет — это ручная
+настройка): oneshot-сервис `lammot-ops.service` с
+`ExecStart=/opt/lammot/deploy/ops-collector.sh` и таймер
+`OnCalendar=*:0/1`; включить `systemctl enable --now lammot-ops.timer`.
+Скрипт идемпотентен, поэтому cron и таймер одновременно держать не нужно.
+
+Как читать вручную:
+
+```bash
+ssh lammot-vps 'tail -n 1 /opt/lammot/data/ops/ops-$(date -u +%Y%m%d).jsonl'
+ssh lammot-vps 'ls -l /opt/lammot/data/ops | tail'
+```
+
+### Ручная проверка `/status`
+
+1. С аккаунта владельца: `/status` → отчёт и кнопки; `🔄 Обновить` редактирует
+   то же сообщение (не чаще раза в 5 с), `🗄 База`, `🖥 Сервер`, `📦 Обновление`,
+   `📋 Ошибки` открывают разделы, `🎵 Производительность` отвечает «после Phase 2».
+2. С чужого аккаунта: `/status` и нажатия кнопок молчат (бот не отвечает).
+3. Кнопка `📋 E-xxxxxxxx` копирует текст ошибки (ID, время, причина, влияние).
+4. `curl -fsS https://<DOMAIN>/readyz` → `{"ok": true, "db": "ok", ...}`.
+
+Ограничения: cold start и downtime — оценка по сэмплам 60 с (точность ±30 c);
+история `ops.jsonl` — 7 дней; `/status` не запускает yt-dlp и не делает новых
+проб; кнопка `copy_text` требует Bot API 7.11+ (в старых клиентах просто не
+сработает).

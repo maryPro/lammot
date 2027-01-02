@@ -1,7 +1,7 @@
 # Lammot — Project Status
 
-Last updated: 2027-01-01
-Verified against: `main @ dfc59ac` (2026-11-25)
+Last updated: 2027-01-02
+Verified against: `main @ ad2a86a` (2027-01-01)
 Maintained by: Project Manager / Architect
 
 > Read this first for current state. Use [ARCHITECTURE.md](../ARCHITECTURE.md)
@@ -33,6 +33,7 @@ Maintained by: Project Manager / Architect
 | Playback trimming — non-destructive start/end (`edit-track`) | Developer (edit-track worktree) | Merged in #41/#42; manual verification pending | Verify trim sheet, preview, trimmed progress/seek, and shared-playlist isolation in a real Telegram WebView | 2026-11-21 |
 | Full-player quick actions and borderless hearts (`fix-player-meta-actions`) | Developer | Merged in #50–#52; manual verification pending | Verify in a real Telegram WebView: hearts are accent outlines with no circle and fill when saved in search, Favorites, shared playlists, and the player; the close chevron is top-right, `♡` and `⋯` sit beside the title, and the transport row holds only prev/play/next | 2026-11-21 |
 | Resolver format availability (`RESOLVER-001`) | Developer (resolver-format-fix worktree) | Implemented, non-integration tests green; pending merge/deploy verification | Merge, rebuild so yt-dlp 2026.11.23 is installed, and play the previously failing tracks on iOS (AAC) and Android (Opus); confirm `outcome=ready`, `clients=web,default`, `itag=251/140/18`, then close RESOLVER-001 | 2026-11-25 |
+| `/status` monitoring, Phase 1 (`feat/status-phase-1`) | Developer | Implemented, 383 Python tests green; pending deploy | Deploy, add the cron line for `deploy/ops-collector.sh` on the VPS, then check `/status` as the owner (sections, buttons, copy button) and silence for a stranger; verify `data/ops/*.jsonl` grows | 2027-01-02 |
 
 ## Known bugs
 
@@ -57,11 +58,17 @@ Maintained by: Project Manager / Architect
 | Parallel prefetch is off in production (`SEARCH_PREFETCH_PARALLEL=0`) | Enabling it makes three prefetches compete; the tapped first result can wait 6.6 s + gate instead of ~2-3 s | Keep it off; consider a staggered prefetch that starts the first result alone | 2026-11-20 |
 | Favorites and playlist rows saved before `artist_id` existed resolve the artist by name through `/api/artists` when tapped | The lookup is a best-effort ytmusicapi search; a transient failure or a missing artist card shows “Artist profile not found” and is not cached, so the next tap retries | Keep the name→browse-id cache in memory; revisit a DB backfill only if lookups show up in production latency | 2026-11-22 |
 | Artist metadata is not prefetched and is cached in-process only | A cold artist/album page costs one ytmusicapi request; a restart empties the cache | Keep the 5 min / 15 min / 1 h TTLs; add prefetch only if production latency shows a need | 2026-11-21 |
+| `/status` needs the host collector cron running; without it the Server section is UNKNOWN | Container uptime, restarts, cold start and downtime are unavailable | Add `* * * * * cd /opt/lammot && ./deploy/ops-collector.sh` to root cron and confirm `data/ops/*.jsonl` grows | 2027-01-02 |
+| Cold start and downtime from `ops.jsonl` are estimates | Sampler granularity is 60 s, so values carry ±30 s error and 24 h need a full day of history | State the period in the report; use the actual history length when shorter than 24 h | 2027-01-02 |
 
 ## Recent decisions
 
 | Date | Decision | Why | Evidence |
 |---|---|---|---|
+| 2027-01-02 | `/status` reads host facts from a cron collector (`data/ops/ops-*.jsonl`) instead of a Docker socket | The app container must not mount the Docker socket, and a crashed app cannot report itself; a host sampler keeps `docker inspect` outside the container | `deploy/ops-collector.sh`, `app/monitoring/host.py`, `docker-compose.yml` |
+| 2027-01-02 | Monitoring history is append-only JSONL under `/data/monitoring` (`errors.jsonl`, later `perf.jsonl`), not new SQLite tables | Changing `app/database.py` is out of scope for monitoring and extra writes must not touch the working DB/WAL; JSONL also survives restarts without schema migrations | `app/monitoring/events.py`, `app/monitoring/errors.py`, `app/monitoring/status.py` |
+| 2027-01-02 | `/status` is owner-only (`OWNER_TG_IDS`, fallback `OWNER_TG_ID`), built in a background task, and every check is PASS/WARNING/FAIL/UNKNOWN behind a timeout with a TTL cache that keeps `measured_at` | Telegram rejects slow webhooks, strangers must not learn the command exists, and an unrun check must never be shown as PASS | `app/monitoring/permissions.py`, `app/monitoring/handlers.py`, `app/main.py`, `tests/test_monitoring_*` |
+| 2027-01-02 | Build facts (`GIT_SHA`, `GIT_SUBJECT`, `BUILD_TIME`) arrive as Docker build args; `deploy/deploy.sh` writes `data/deploy.json` after `up -d --wait` (and on failure before rollback) | `.git` is excluded from the image and no GitHub token is used; the report must separate "on GitHub", "deployed" and "started healthy" | `Dockerfile`, `docker-compose.yml`, `deploy/deploy.sh`, `app/monitoring/updates.py` |
 | 2027-01-01 | YouTube streaming goes through the bgutil PO-token sidecar (`BGUTIL_BASE_URL`); the resolver canary now probes bytes from the CDN, not only the resolve | On the VPS IP googlevideo answers 403 for every resolved URL (opus and aac) because yt-dlp has no GVS PO token, and the old canary reported `ok` because it never fetched a byte | `docker-compose.yml`, `requirements.txt`, `app/main.py`, `tests/test_api.py` |
 | 2027-01-01 | The main scenario «search → tap → plays» is covered by two layers: a manual checklist for a real Telegram WebView (`docs/smoke-test.md`) and an integration Playwright test in Chromium (`tests/test_webview_smoke.py`) with a signed initData | Chromium is not the Telegram WebView: autoplay, iOS duration doubling and player rendering only reproduce on a device; the Chromium test still catches regressions in the client → /api/stream → /audio chain without a phone | `docs/smoke-test.md`, `tests/test_webview_smoke.py`, `requirements-e2e.txt` |
 | 2027-01-01 | Production moved from Railway to the VPS (nano G11s); `railway.json` and `docs/eu-migration.md` are removed, deploy is `docker compose` (`app` + `caddy`) driven by `deploy/deploy.sh`, backups by `deploy/backup.sh` | The Railway trial expired and the service can no longer start; the VPS is the only production host | `docker-compose.yml`, `Caddyfile`, `deploy/`, `README.md`, `ARCHITECTURE.md` |
@@ -93,6 +100,7 @@ Maintained by: Project Manager / Architect
 
 | Date | Change | Commit / PR |
 |---|---|---|
+| 2027-01-02 | Monitoring Phase 1: owner-only `/status` (bot, server, database, storage, music, errors, updates), host ops collector, JSONL error history, build-info in the image, `GET /readyz` separate from `/healthz` | branch `feat/status-phase-1` |
 | 2027-01-01 | `AUDIO-403` closed: with the bgutil PO-token sidecar and a fresh cookie export the search→tap→play smoke test passes against prod (`tests/test_webview_smoke.py` passed in 13 s; logs show `cdn_warm status=206`, `/audio` 206 and `audio_relay bytes=1418982`). Root cause was a rotated YouTube session in `cookies.txt` (yt-dlp: cookies are no longer valid) plus the missing GVS PO token; URLs cached before the refresh answer 403 on the first warm, then `/audio` invalidates and re-resolves | `feat/bgutil-po-token` (PR #63) + fresh `/cookies` |
 | 2027-01-01 | bgutil PO-token sidecar wired into compose, canary checks CDN bytes (`canary_cdn_blocked`) | branch `feat/bgutil-po-token` |
 | 2027-01-01 | Added the WebView smoke checklist, the Playwright search→tap→play smoke test (`requirements-e2e.txt`, integration-marked) and the JS test job in CI | branch `feat/webview-smoke-test` |

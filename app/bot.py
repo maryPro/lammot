@@ -75,7 +75,7 @@ async def setup(client: httpx.AsyncClient, bot_token: str, public_url: str) -> O
     await call(client, bot_token, "setWebhook", {
         "url": public_url + WEBHOOK_PATH,
         "secret_token": webhook_secret(bot_token),
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
         "drop_pending_updates": True,
     })
     await call(client, bot_token, "setChatMenuButton", {
@@ -163,6 +163,46 @@ async def delete_message(
         })
     except TelegramError:
         pass
+
+
+async def edit_message_text(
+    client: httpx.AsyncClient,
+    bot_token: str,
+    chat_id: int,
+    message_id: int,
+    text: str,
+    *,
+    parse_mode: Optional[str] = None,
+    reply_markup: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Edit a message sent by the bot (used by /status buttons)."""
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if reply_markup is not None:
+        payload["reply_markup"] = reply_markup
+    await call(client, bot_token, "editMessageText", payload)
+
+
+async def answer_callback_query(
+    client: httpx.AsyncClient,
+    bot_token: str,
+    callback_query_id: str,
+    *,
+    text: Optional[str] = None,
+    show_alert: bool = False,
+) -> None:
+    """Stop the client-side spinner; Telegram expects this for every callback."""
+    payload: Dict[str, Any] = {"callback_query_id": callback_query_id}
+    if text:
+        payload["text"] = text
+        payload["show_alert"] = show_alert
+    await call(client, bot_token, "answerCallbackQuery", payload)
 
 
 async def download_document(
