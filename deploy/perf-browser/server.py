@@ -29,7 +29,7 @@ import time
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 PORT = int(os.getenv("PERF_BROWSER_PORT", "8001"))
 APP_INTERNAL_URL = os.getenv("PERF_APP_INTERNAL_URL", "http://app:8000").rstrip("/")
@@ -42,6 +42,12 @@ CHROMIUM_ARGS = [
     "--mute-audio",
     "--disable-dev-shm-usage",
     "--no-sandbox",
+    # Headless pages are treated as occluded/background; without these Chromium
+    # throttles media loading and the measurement stalls or times out.
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-features=CalculateNativeWinOcclusion",
 ]
 
 PAGE_HTML = """<!doctype html>
@@ -131,7 +137,13 @@ def _worker() -> None:
                 break
             audio_url, timeout_ms, future = job
             try:
-                page.set_content(PAGE_HTML.format(src=html.escape(audio_url, quote=True)))
+                page.bring_to_front()
+                # A real http origin instead of about:blank: some Chromium media
+                # paths behave differently for opaque origins.
+                page.goto(
+                    f"http://127.0.0.1:{PORT}/page?src={quote(audio_url, safe='')}",
+                    wait_until="domcontentloaded",
+                )
                 result = page.evaluate(MEASURE_JS, {"timeout": timeout_ms})
                 future.set_result(result)
             except Exception as exc:  # noqa: BLE001 - report to the caller
@@ -178,8 +190,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/healthz":
+        parsed = urlsplit(self.path)
+        if parsed.path == "/healthz":
             self._send(200, {"ok": True})
+            return
+        if parsed.path == "/page":
+            src = (parse_qs(parsed.query).get("src") or [""])[0]
+            if not _allowed(src):
+                self._send(403, {"ok": False, "error": "forbidden_url"})
+                return
+            body = PAGE_HTML.format(src=html.escape(src, quote=True)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "text/html; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("cache-control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
             return
         self._send(404, {"ok": False, "error": "not_found"})
 

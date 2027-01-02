@@ -159,6 +159,20 @@ async def test_five_tracks_produce_a_completed_run(monkeypatch, temp_db):
     assert all(track["cache_status"] == "cold" for track in run["tracks"])
 
 
+async def test_progress_views_carry_running_counters(monkeypatch, temp_db):
+    fakes = Fakes()
+    await temp_db.perf_seed_catalog(_catalog())
+
+    await _run(monkeypatch, temp_db, fakes)
+
+    progress = [view for view in fakes.views if view.stage == "progress"]
+    assert [view.summary.success_count for view in progress] == [1, 2, 3, 4, 5]
+    assert [view.summary.fail_count for view in progress] == [0, 0, 0, 0, 0]
+    for view in progress:
+        assert view.remaining_seconds is not None
+        assert 0 <= view.remaining_seconds <= (view.estimated_seconds or 0) + 1
+
+
 async def test_used_tracks_are_marked(monkeypatch, temp_db):
     fakes = Fakes()
     await temp_db.perf_seed_catalog(_catalog())
