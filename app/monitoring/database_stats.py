@@ -135,8 +135,10 @@ async def ping(path: Optional[str] = None) -> bool:
         return False
     try:
         async with aiosqlite.connect(str(target)) as conn:
-            async with conn.execute("SELECT 1") as cursor:
+            # SELECT 1 never touches the file header, so it succeeds even for a
+            # corrupt database. schema_version reads the header and fails.
+            async with conn.execute("PRAGMA schema_version") as cursor:
                 row = await cursor.fetchone()
-            return bool(row and row[0] == 1)
+            return bool(row)
     except Exception:
         return False
