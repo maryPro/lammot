@@ -25,6 +25,7 @@ import tempfile
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path as FsPath
 from typing import Any, AsyncIterator, Deque, Dict, List, Literal, Optional
 
@@ -38,9 +39,11 @@ from pydantic import BaseModel, Field
 
 from app import auth, artist, bot, database, radio, resolver, search
 from app.monitoring import errors as monitoring_errors
+from app.monitoring import alerts as monitoring_alerts
 from app.monitoring import handlers as monitoring_handlers
 from app.monitoring import health as monitoring_health
 from app.monitoring import permissions as monitoring_permissions
+from app.monitoring import playback as monitoring_playback
 from app.monitoring import status as monitoring_status
 from app.prefetch import SearchPrefetcher
 
@@ -115,6 +118,7 @@ def _env_float(name: str, default: float) -> float:
 
 CANARY_INTERVAL_SECONDS = max(60, _env_int("CANARY_INTERVAL_SECONDS", 900))
 CANARY_START_DELAY_SECONDS = max(1, _env_int("CANARY_START_DELAY_SECONDS", 15))
+ALERT_START_DELAY_SECONDS = max(1, _env_int("MONITOR_ALERT_START_DELAY", 60))
 COOKIE_TEST_TIMEOUT_SECONDS = max(5.0, _env_float("COOKIE_TEST_TIMEOUT_SECONDS", 45.0))
 COOKIES_MAX_BYTES = 100 * 1024
 
@@ -141,6 +145,9 @@ _alert_lock = asyncio.Lock()
 _last_alert_seq = 0
 _last_alert_status = "unknown"
 _last_alert_account = "primary"
+
+# Set in lifespan; the alert loop needs the same paths and thresholds.
+_monitor_config: Optional[monitoring_status.MonitoringConfig] = None
 
 AUDIO_KEY = auth.derive_key(BOT_TOKEN, b"lammot-audio")
 WEBHOOK_SECRET = bot.webhook_secret(BOT_TOKEN)
@@ -198,10 +205,17 @@ async def _warm_cdn(url: str, headers: Dict[str, str]) -> bool:
             client.build_request("GET", url, headers=warm_headers), stream=True
         )
         try:
+            ttfb_ms = (time.perf_counter() - started) * 1000
             logger.info(
                 "cdn_warm status=%s ttfb_ms=%.0f",
                 resp.status_code,
-                (time.perf_counter() - started) * 1000,
+                ttfb_ms,
+            )
+            monitoring_playback.record_event(
+                "cdn_warm",
+                status=resp.status_code,
+                ttfb_ms=round(ttfb_ms, 1),
+                ok=resp.status_code < 400,
             )
             return resp.status_code < 400
         finally:
@@ -312,6 +326,7 @@ async def _run_canary_once() -> None:
     video_ids = _canary_video_ids()
     if not video_ids:
         return
+    started = time.perf_counter()
     results: List[str] = []
     for video_id in video_ids:
         try:
@@ -340,6 +355,13 @@ async def _run_canary_once() -> None:
         resolver.set_status("degraded", reason="canary_cdn_blocked")
     else:
         resolver.set_status("degraded", reason="canary_degraded")
+    monitoring_playback.record_event(
+        "canary",
+        result=status,
+        results=",".join(results),
+        duration_ms=round((time.perf_counter() - started) * 1000, 1),
+        ok=status == "ok",
+    )
     await _alert_on_transition()
 
 
@@ -364,10 +386,47 @@ async def _stats_loop() -> None:
             raise
 
 
+async def _alert_loop() -> None:
+    """
+    Evaluate non-resolver alert rules on a timer.
+
+    Resolver transitions are already handled by ``_alert_on_transition``; the
+    engine is called with RESOLVER_KEYS excluded so the owner never gets the
+    same bot-check message twice.
+    """
+    config = _monitor_config
+    if config is None:
+        return
+    await asyncio.sleep(ALERT_START_DELAY_SECONDS)
+    while True:
+        try:
+            if _owner_tg_id() is not None:
+                report = await monitoring_status.build_report(
+                    client=_get_http(),
+                    bot_token=BOT_TOKEN,
+                    config=config,
+                )
+                emitted = monitoring_alerts.evaluate(
+                    report,
+                    state_path=monitoring_alerts.alerts_path(config.monitor_dir),
+                    now=datetime.now(timezone.utc),
+                    cooldown=config.alert_cooldown,
+                    exclude=monitoring_alerts.RESOLVER_KEYS,
+                )
+                for alert in emitted:
+                    await _send_owner_message(alert.text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Alert loop failed")
+        await asyncio.sleep(config.alert_interval)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    global _bot_username, _http_client, _search_prefetcher
+    global _bot_username, _http_client, _search_prefetcher, _monitor_config
     monitor_config = monitoring_status.MonitoringConfig.from_env()
+    _monitor_config = monitor_config
     # WARNING+ records become /status material; a monitoring bug never breaks
     # logging because JsonlHandler swallows its own errors.
     monitoring_errors.install_handler(monitor_config.monitor_dir)
@@ -375,6 +434,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         http_getter=_get_http,
         bot_token=BOT_TOKEN,
         config=monitor_config,
+        canary_runner=_run_canary_once,
     )
     await database.init_db()
 
@@ -399,6 +459,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     if _canary_video_ids():
         tasks.append(asyncio.create_task(_canary_loop()))
     tasks.append(asyncio.create_task(_stats_loop()))
+    if _owner_tg_id() is not None:
+        tasks.append(asyncio.create_task(_alert_loop()))
 
     if SEARCH_PREFETCH_ENABLED:
         _search_prefetcher = SearchPrefetcher(
@@ -823,7 +885,24 @@ async def api_stream(
     signed same-origin link the <audio> tag can play.
     """
     stream_limiter.check(user.id)
+    cache_label = "hit" if resolver.has_cached_stream(video_id, fmt) else "miss"
     started = time.perf_counter()
+
+    def _record_stream(ok: bool, error: Optional[str] = None, resolve_ms: Optional[float] = None) -> None:
+        monitoring_playback.record_event(
+            "stream",
+            video_id=video_id,
+            format=fmt,
+            prefetch=prefetch,
+            resolve_ms=round(
+                resolve_ms if resolve_ms is not None else (time.perf_counter() - started) * 1000,
+                1,
+            ),
+            cache=cache_label,
+            ok=ok,
+            error=error,
+        )
+
     try:
         if prefetch:
             cdn_url = await run_in_threadpool(
@@ -832,6 +911,7 @@ async def api_stream(
         else:
             cdn_url = await run_in_threadpool(resolver.get_stream_url, video_id, fmt)
     except resolver.BotCheckError:
+        _record_stream(False, "bot_check")
         logger.warning(
             "Stream: bot check video_id=%s format=%s", video_id, fmt
         )
@@ -840,15 +920,18 @@ async def api_stream(
             503, "bot_check", "Music service is temporarily unavailable"
         )
     except resolver.UnavailableError:
+        _record_stream(False, "unavailable")
         logger.info("Stream: unavailable video_id=%s format=%s", video_id, fmt)
         return _error_response(404, "unavailable", "This track is not available")
     except resolver.TransientResolveError:
+        _record_stream(False, "transient")
         logger.warning(
             "Stream: transient resolve error video_id=%s format=%s", video_id, fmt
         )
         await _alert_on_transition()
         return _error_response(502, "upstream_error", "Stream service unavailable")
     except Exception:
+        _record_stream(False, "error")
         logger.exception(
             "Stream resolve failed for video_id=%s format=%s", video_id, fmt
         )
@@ -856,6 +939,7 @@ async def api_stream(
     await _alert_on_transition()
 
     resolve_ms = (time.perf_counter() - started) * 1000
+    _record_stream(True, resolve_ms=resolve_ms)
     logger.info(
         "api_stream video_id=%s format=%s prefetch=%s resolve_ms=%.0f",
         video_id,
@@ -883,6 +967,7 @@ async def _relay(
     fmt: str = "",
     resolve_ms: float = 0.0,
     cdn_ms: float = 0.0,
+    cache: str = "",
 ) -> AsyncIterator[bytes]:
     started = time.perf_counter()
     first_chunk_ms: Optional[float] = None
@@ -895,6 +980,7 @@ async def _relay(
             yield chunk
     finally:
         await resp.aclose()
+        total_ms = (time.perf_counter() - started) * 1000
         logger.info(
             "audio_relay video_id=%s format=%s resolve_ms=%.0f cdn_ms=%.0f "
             "first_chunk_ms=%.0f total_ms=%.0f bytes=%d",
@@ -903,8 +989,22 @@ async def _relay(
             resolve_ms,
             cdn_ms,
             first_chunk_ms if first_chunk_ms is not None else -1.0,
-            (time.perf_counter() - started) * 1000,
+            total_ms,
             total_bytes,
+        )
+        ok = first_chunk_ms is not None and total_bytes > 0
+        monitoring_playback.record_event(
+            "audio",
+            video_id=video_id,
+            format=fmt,
+            resolve_ms=round(resolve_ms, 1),
+            cdn_ms=round(cdn_ms, 1),
+            first_chunk_ms=round(first_chunk_ms, 1) if first_chunk_ms is not None else -1.0,
+            total_ms=round(total_ms, 1),
+            bytes=total_bytes,
+            cache=cache or None,
+            ok=ok,
+            error=None if ok else "no_bytes",
         )
 
 
@@ -926,6 +1026,22 @@ async def audio_relay(
     logger.info("audio_start video_id=%s format=%s", video_id, fmt)
     resolve_ms = 0.0
     cdn_ms = 0.0
+    cache_label = "hit" if resolver.has_cached_stream(video_id, fmt) else "miss"
+
+    def _record_audio_failure(error: str) -> None:
+        monitoring_playback.record_event(
+            "audio",
+            video_id=video_id,
+            format=fmt,
+            resolve_ms=round(resolve_ms, 1),
+            cdn_ms=round(cdn_ms, 1),
+            first_chunk_ms=-1.0,
+            total_ms=0.0,
+            bytes=0,
+            cache=cache_label,
+            ok=False,
+            error=error,
+        )
 
     range_header = request.headers.get("range")
     if range_header and not _RANGE_RE.match(range_header):
@@ -939,17 +1055,21 @@ async def audio_relay(
         try:
             cdn_url = await run_in_threadpool(resolver.get_stream_url, video_id, fmt)
         except resolver.BotCheckError:
+            _record_audio_failure("bot_check")
             logger.warning("Audio: bot check video_id=%s format=%s", video_id, fmt)
             await _alert_on_transition()
             raise HTTPException(status_code=503, detail="Audio source temporarily unavailable")
         except resolver.UnavailableError:
+            _record_audio_failure("unavailable")
             logger.info("Audio: unavailable video_id=%s format=%s", video_id, fmt)
             raise HTTPException(status_code=404, detail="No playable audio stream for this track")
         except resolver.TransientResolveError:
+            _record_audio_failure("transient")
             logger.warning("Audio: transient resolve error video_id=%s format=%s", video_id, fmt)
             await _alert_on_transition()
             raise HTTPException(status_code=502, detail="Audio source unavailable")
         except Exception:
+            _record_audio_failure("error")
             logger.exception("Audio: resolve failed for video_id=%s", video_id)
             raise HTTPException(status_code=502, detail="Audio source unavailable")
 
@@ -1004,7 +1124,7 @@ async def audio_relay(
         status_code = 200
         out_headers.pop("content-range", None)
     return StreamingResponse(
-        _relay(resp, video_id, fmt, resolve_ms, cdn_ms),
+        _relay(resp, video_id, fmt, resolve_ms, cdn_ms, cache=cache_label),
         status_code=status_code,
         headers=out_headers,
     )

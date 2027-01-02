@@ -871,3 +871,64 @@ async def test_webhook_cookies_rejects_invalid_format(client, monkeypatch, tmp_p
     assert target.read_bytes() == b"old"
     verify.assert_not_called()
     assert any("Некорректный формат" in c.args[3].get("text", "") for c in call.call_args_list)
+
+
+# ------------------------------------------------------- phase 2: perf events
+async def test_stream_records_a_perf_event(client, headers):
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main._schedule_cdn_warm"), \
+         patch("app.main.monitoring_playback.record_event") as record:
+        r = await client.get(f"/api/stream/{VID}", headers=headers)
+
+    assert r.status_code == 200
+    record.assert_called_once()
+    args, kwargs = record.call_args
+    assert args[0] == "stream"
+    assert kwargs["ok"] is True
+    assert kwargs["cache"] in ("hit", "miss")
+    assert kwargs["resolve_ms"] >= 0
+
+
+async def test_audio_relay_records_a_perf_event(client, headers, cdn):
+    seen, answers = cdn
+    answers.append((206, {"content-type": "audio/webm"}, b"OPUS"))
+    link = await _audio_link(client, headers)
+
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main.monitoring_playback.record_event") as record:
+        r = await client.get(link, headers={"Range": "bytes=0-3"})
+
+    assert r.status_code == 206
+    audio_calls = [call for call in record.call_args_list if call.args[0] == "audio"]
+    assert audio_calls
+    kwargs = audio_calls[0].kwargs
+    assert kwargs["ok"] is True
+    assert kwargs["bytes"] == 4
+    assert kwargs["first_chunk_ms"] >= 0
+
+
+async def test_warm_cdn_records_a_perf_event(cdn):
+    seen, answers = cdn
+    answers.append((206, {"content-type": "audio/webm"}, b"X"))
+
+    with patch("app.main.monitoring_playback.record_event") as record:
+        await main._warm_cdn(CDN_URL, {"User-Agent": "test"})
+
+    record.assert_called_once()
+    args, kwargs = record.call_args
+    assert args[0] == "cdn_warm"
+    assert kwargs["status"] == 206
+    assert kwargs["ok"] is True
+
+
+async def test_canary_records_a_perf_event(client, monkeypatch):
+    monkeypatch.setenv("CANARY_VIDEO_IDS", VID)
+    with patch("app.main.resolver.get_stream_url", return_value=CDN_URL), \
+         patch("app.main._warm_cdn", return_value=True), \
+         patch("app.main.monitoring_playback.record_event") as record:
+        await main._run_canary_once()
+
+    canary_calls = [call for call in record.call_args_list if call.args[0] == "canary"]
+    assert canary_calls
+    assert canary_calls[0].kwargs["ok"] is True
+    assert canary_calls[0].kwargs["result"] == "ok"

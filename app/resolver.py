@@ -1450,6 +1450,21 @@ def get_stream_headers(video_id: str, prefer: str = "opus") -> Dict[str, str]:
     return dict(_DEFAULT_HEADERS)
 
 
+def has_cached_stream(video_id: str, prefer: str = "opus") -> bool:
+    """
+    Whether get_stream_url() would answer from the in-memory cache.
+
+    Monitoring uses this to label a resolve as warm or cold.  It is a cheap
+    read; a concurrent request may still fill the cache between this check and
+    the resolve, so the label is an observation, not a guarantee.
+    """
+    try:
+        key = _cache_key(_validate(video_id, prefer), prefer)
+    except ValueError:
+        return False
+    return cache_get(key) is not None
+
+
 def invalidate(video_id: str, prefer: str = "opus") -> None:
     """Forget the cached URL (e.g. the CDN answered 403), so the next call re-resolves."""
     key = _cache_key(video_id, prefer)

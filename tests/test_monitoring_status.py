@@ -312,3 +312,180 @@ async def test_collect_errors_is_cached(tmp_path, monkeypatch):
     await status.collect_errors(config, NOW, cache)
 
     assert calls == [config.monitor_dir]
+
+
+# ------------------------------------------------------------ phase 2: playback
+def _write_perf(directory, records):
+    import json
+
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "perf.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    return path
+
+
+def _perf(kind, ts, **fields):
+    payload = {"ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "kind": kind}
+    payload.update(fields)
+    return payload
+
+
+async def test_build_report_reads_playback_history(tmp_path, temp_db):
+    from datetime import timedelta
+
+    _write_perf(
+        tmp_path / "monitoring",
+        [
+            _perf("audio", NOW - timedelta(minutes=5), first_chunk_ms=250.0, ok=True),
+            _perf("audio", NOW - timedelta(minutes=4), first_chunk_ms=350.0, ok=True),
+            _perf("stream", NOW - timedelta(minutes=4), resolve_ms=20.0, cache="hit", ok=True),
+            _perf("stream", NOW - timedelta(minutes=3), resolve_ms=2000.0, cache="miss", ok=True),
+            _perf("canary", NOW - timedelta(minutes=10), duration_ms=3000.0, ok=True),
+        ],
+    )
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(tmp_path / "ops"),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    last = report.find("playback.last")
+    assert last.status is Status.PASS
+    assert "первый байт" in last.value
+    assert report.find("playback.audio").status is Status.PASS
+    assert "2 изм." in report.find("playback.audio").value
+    assert report.find("playback.resolve").status is Status.PASS
+    assert "warm" in report.find("playback.resolve").value
+    assert report.section("playback") is not None
+
+
+async def test_playback_failure_is_warning(tmp_path, temp_db):
+    from datetime import timedelta
+
+    _write_perf(
+        tmp_path / "monitoring",
+        [
+            _perf("audio", NOW - timedelta(minutes=5), first_chunk_ms=250.0, ok=True),
+            _perf("audio", NOW - timedelta(minutes=1), ok=False, error="timeout"),
+        ],
+    )
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(tmp_path / "ops"),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    assert report.find("playback.audio").status is Status.WARNING
+    assert report.find("playback.last").status is Status.WARNING
+
+
+async def test_playback_without_history_is_unknown(tmp_path, temp_db):
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(tmp_path / "ops"),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    assert report.find("playback.last").status is Status.UNKNOWN
+    assert report.find("playback.audio").status is Status.UNKNOWN
+
+
+async def test_canary_fail_streak_fails_the_playback_check(tmp_path, temp_db):
+    from datetime import timedelta
+
+    _write_perf(
+        tmp_path / "monitoring",
+        [
+            _perf("canary", NOW - timedelta(minutes=30), duration_ms=1000.0, ok=False),
+            _perf("canary", NOW - timedelta(minutes=20), duration_ms=1000.0, ok=False),
+            _perf("canary", NOW - timedelta(minutes=10), duration_ms=1000.0, ok=False),
+        ],
+    )
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(tmp_path / "ops"),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+        canary_fail_streak=3,
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    assert report.find("playback.canary").status is Status.FAIL
+
+
+async def test_db_size_check_uses_the_threshold(tmp_path, temp_db):
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(tmp_path / "ops"),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+        db_max_mb=0.000001,
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    assert report.find("db.size") is not None
+    assert report.find("db.size").status is Status.WARNING
+
+
+async def test_bot_restarts_check_is_reported(tmp_path, temp_db):
+    import json
+    from datetime import timedelta
+
+    ops = tmp_path / "ops"
+    ops.mkdir()
+
+    def sample(ts, restarts):
+        return {
+            "ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "host": {},
+            "container": {
+                "id": "abc",
+                "status": "running",
+                "running": True,
+                "restart_count": restarts,
+                "started_at": (NOW - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "health_status": "healthy",
+                "health_log": [],
+            },
+        }
+
+    (ops / "ops-20270102.jsonl").write_text(
+        json.dumps(sample(NOW - timedelta(hours=2), 0)) + "\n"
+        + json.dumps(sample(NOW, 2)) + "\n"
+    )
+    config = status.MonitoringConfig(
+        data_dir=str(tmp_path / "data"),
+        ops_dir=str(ops),
+        monitor_dir=str(tmp_path / "monitoring"),
+        db_path=str(tmp_path / "test.db"),
+    )
+
+    report = await status.build_report(
+        client=None, config=config, now=NOW, cache=status.TTLCache()
+    )
+
+    restarts = report.find("bot.restarts")
+    assert restarts is not None
+    assert restarts.status is Status.WARNING
+    assert restarts.value == "2"

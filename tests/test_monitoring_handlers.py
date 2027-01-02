@@ -188,3 +188,60 @@ async def test_telegram_error_does_not_escape(monkeypatch, tmp_path):
     monkeypatch.setattr(handlers.bot, "call", boom)
 
     assert await handlers.handle(_message("/status")) is True
+
+
+# ------------------------------------------------------- phase 2: performance
+def _perf_report():
+    playback_checks = [
+        CheckResult("playback.last", Status.PASS, "последний первый байт 5 мин назад (250 мс)", measured_at=NOW),
+        CheckResult("playback.audio", Status.PASS, "2 изм., avg 300 мс", measured_at=NOW),
+    ]
+    return Report(
+        generated_at=NOW,
+        sections=[
+            Section("bot", "🤖 Бот", [CheckResult("bot.summary", Status.PASS, "онлайн", measured_at=NOW)]),
+            Section("playback", "🎵 Производительность", playback_checks),
+        ],
+    )
+
+
+async def test_perf_callback_renders_the_real_section(monkeypatch, tmp_path):
+    calls = _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("OWNER_TG_IDS", "42")
+
+    async def factory():
+        return _perf_report()
+
+    handlers._runtime.report_factory = factory
+
+    assert await handlers.handle(_callback("st:perf")) is True
+    edit = next(payload for method, payload in calls if method == "editMessageText")
+    assert "Производительность" in edit["text"]
+    assert "появится после Phase 2" not in edit["text"]
+    assert "первый байт" in edit["text"]
+
+
+async def test_perf_run_is_throttled(monkeypatch, tmp_path):
+    calls = _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("OWNER_TG_IDS", "42")
+    runs = []
+
+    async def runner():
+        runs.append(1)
+
+    handlers._runtime.canary_runner = runner
+    handlers._runtime.config.perf_min_interval = 3600
+
+    assert await handlers.handle(_callback("st:perfrun")) is True
+    assert await handlers.handle(_callback("st:perfrun")) is True
+
+    assert len(runs) == 1
+
+
+async def test_perf_run_without_runner_answers(monkeypatch, tmp_path):
+    calls = _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("OWNER_TG_IDS", "42")
+
+    assert await handlers.handle(_callback("st:perfrun")) is True
+    answers = [payload for method, payload in calls if method == "answerCallbackQuery"]
+    assert answers

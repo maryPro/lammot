@@ -26,6 +26,7 @@ from app.monitoring import (
     errors as errors_module,
     health,
     host,
+    playback,
     storage,
     updates,
 )
@@ -38,6 +39,7 @@ TTL_STORAGE = 60.0
 TTL_UPDATES = 300.0
 TTL_DB_INTEGRITY = 3600.0
 TTL_ERRORS = 30.0
+TTL_PLAYBACK = 30.0
 # The canary check reads the resolver state and is intentionally not cached:
 # its job is to show the latest transition, and the canary itself runs every
 # CANARY_INTERVAL_SECONDS.
@@ -71,6 +73,11 @@ class MonitoringConfig:
     disk_fail: float = 92.0
     mem_warn: float = 85.0
     canary_interval: int = 900
+    db_max_mb: float = 200.0
+    canary_fail_streak: int = 3
+    alert_cooldown: float = 3600.0
+    alert_interval: float = 300.0
+    perf_min_interval: float = 3600.0
 
     @classmethod
     def from_env(cls, environ: Optional[Mapping[str, str]] = None) -> "MonitoringConfig":
@@ -87,6 +94,11 @@ class MonitoringConfig:
             disk_fail=_env_float("MONITOR_DISK_FAIL", 92.0, env),
             mem_warn=_env_float("MONITOR_MEM_WARN", 85.0, env),
             canary_interval=max(60, _env_int("CANARY_INTERVAL_SECONDS", 900, env)),
+            db_max_mb=max(1.0, _env_float("MONITOR_DB_MAX_MB", 200.0, env)),
+            canary_fail_streak=max(1, _env_int("MONITOR_CANARY_FAIL_STREAK", 3, env)),
+            alert_cooldown=max(60.0, _env_float("MONITOR_ALERT_COOLDOWN", 3600.0, env)),
+            alert_interval=max(60.0, _env_float("MONITOR_ALERT_INTERVAL", 300.0, env)),
+            perf_min_interval=max(60.0, _env_float("MONITOR_PERF_MIN_INTERVAL", 3600.0, env)),
         )
 
 
@@ -112,6 +124,9 @@ class TTLCache:
 
     def set(self, key: str, value: Any) -> None:
         self._values[key] = (time.monotonic(), value)
+
+    def invalidate(self, key: str) -> None:
+        self._values.pop(key, None)
 
     def clear(self) -> None:
         self._values.clear()
@@ -260,6 +275,9 @@ async def _bot_checks(
             source="data/ops/ops-*.jsonl",
             now=now,
         )
+        restarts_check = _unknown(
+            "bot.restarts", "нет ops.jsonl", source="data/ops/ops-*.jsonl", now=now
+        )
     else:
         container_data = host.container(latest)
         if not container_data:
@@ -269,6 +287,9 @@ async def _bot_checks(
                 source="data/ops/ops-*.jsonl",
                 now=now,
             )
+            restarts_check = _unknown(
+                "bot.restarts", "нет данных контейнера", source="ops.jsonl", now=now
+            )
             summary_status = _combine([healthz, container])
             summary = CheckResult(
                 "bot.summary",
@@ -277,7 +298,7 @@ async def _bot_checks(
                 source="ops.jsonl + /healthz",
                 measured_at=now,
             )
-            return [summary, healthz, identity, container], summary
+            return [summary, healthz, identity, container, restarts_check], summary
         uptime = host.container_uptime_seconds(latest, now=now)
         restarts = host.restarts_24h(samples)
         cold = host.cold_start_seconds(latest)
@@ -300,6 +321,19 @@ async def _bot_checks(
             measured_at=now,
             detail=detail,
         )
+        if restarts is None:
+            restarts_check = _unknown(
+                "bot.restarts", "мало данных (нужно ≥ 2 сэмпла)", source="ops.jsonl", now=now
+            )
+        else:
+            restarts_check = CheckResult(
+                "bot.restarts",
+                Status.PASS if restarts == 0 else Status.WARNING,
+                str(restarts),
+                source="docker inspect via ops.jsonl",
+                measured_at=now,
+                detail="прирост RestartCount за 24 ч",
+            )
 
     summary_status = _combine([healthz, container])
     summary_value = container.value or healthz.value or Status(summary_status).label
@@ -312,7 +346,7 @@ async def _bot_checks(
         source="ops.jsonl + /healthz",
         measured_at=now,
     )
-    return [summary, healthz, identity, container], summary
+    return [summary, healthz, identity, container, restarts_check], summary
 
 
 def _server_checks(
@@ -538,8 +572,10 @@ async def _database_checks(
     counts = stats.counts
     size = (stats.file_bytes or 0) + (stats.wal_bytes or 0)
     counts_ok = stats.ok
+    size_mb = size / (1024 * 1024)
+    size_status = Status.PASS if size_mb < config.db_max_mb else Status.WARNING
     summary_status = overall_status(
-        [Status.PASS if counts_ok else Status.FAIL, integrity_status]
+        [Status.PASS if counts_ok else Status.FAIL, integrity_status, size_status]
     )
     summary = CheckResult(
         "db.summary",
@@ -564,7 +600,15 @@ async def _database_checks(
         source="SQLite",
         measured_at=measured_at,
     )
-    return [summary, integrity, counts_check], summary
+    db_size = CheckResult(
+        "db.size",
+        size_status,
+        human_bytes(size),
+        source="SQLite",
+        measured_at=measured_at,
+        detail=f"порог {config.db_max_mb:.0f} МБ",
+    )
+    return [summary, integrity, counts_check, db_size], summary
 
 
 def _storage_checks(
@@ -712,6 +756,11 @@ async def _music_checks(
     return [summary, resolver_check, canary, ytdlp, bgutil], summary
 
 
+def invalidate_playback(config: MonitoringConfig) -> None:
+    """Drop the cached playback bundle after a manual canary run."""
+    _CACHE.invalidate(f"playback:{config.monitor_dir}")
+
+
 async def collect_errors(
     config: MonitoringConfig,
     now: Optional[datetime] = None,
@@ -828,6 +877,163 @@ def _updates_checks(config: MonitoringConfig, now: datetime) -> tuple[List[Check
     return [summary, build, deploy], summary
 
 
+async def _playback_checks(
+    config: MonitoringConfig,
+    now: datetime,
+    cache: TTLCache,
+) -> tuple[List[CheckResult], CheckResult]:
+    records = await cached_sync(
+        cache,
+        f"playback:{config.monitor_dir}",
+        TTL_PLAYBACK,
+        lambda: playback.read_events(config.monitor_dir, now=now),
+    )
+    aggregates = {
+        kind: playback.aggregate(records, kind=kind, metric=metric)
+        for kind, metric in playback.KINDS.items()
+    }
+
+    audio_records = [record for record in records if record.get("kind") == "audio"]
+    last = audio_records[-1] if audio_records else None
+    if last is None:
+        last_check = _unknown(
+            "playback.last",
+            "нет событий воспроизведения за 7 дней",
+            source="data/monitoring/perf.jsonl",
+            now=now,
+        )
+    else:
+        last_ts = last.get("_ts")
+        age = (now - last_ts).total_seconds() if last_ts is not None else None
+        first_chunk = last.get("first_chunk_ms")
+        ok = last.get("ok") is True
+        value = "последний первый байт"
+        if age is not None:
+            value += f" {host.human_duration(age)} назад"
+        if isinstance(first_chunk, (int, float)) and first_chunk >= 0:
+            value += f" ({first_chunk:.0f} мс)"
+        last_check = CheckResult(
+            "playback.last",
+            Status.PASS if ok else Status.WARNING,
+            value,
+            source="data/monitoring/perf.jsonl",
+            measured_at=last_ts or now,
+            detail="" if ok else f"последняя попытка: {last.get('error') or 'ошибка'}",
+        )
+
+    audio = aggregates["audio"]
+    if audio.count == 0:
+        audio_check = _unknown(
+            "playback.audio",
+            "нет измерений первого байта",
+            source="data/monitoring/perf.jsonl",
+            now=now,
+        )
+    else:
+        pieces = [f"{audio.samples} изм."]
+        if audio.avg is not None:
+            pieces.append(f"avg {audio.avg:.0f} мс")
+        if audio.median is not None:
+            pieces.append(f"медиана {audio.median:.0f} мс")
+        if audio.p95 is not None:
+            pieces.append(f"p95 {audio.p95:.0f} мс")
+        else:
+            pieces.append("p95: мало данных")
+        if audio.fail:
+            pieces.append(f"ошибок {audio.fail}")
+        audio_check = CheckResult(
+            "playback.audio",
+            Status.PASS if audio.fail == 0 else Status.WARNING,
+            ", ".join(pieces),
+            source="data/monitoring/perf.jsonl",
+            measured_at=audio.last_ts or now,
+            detail="серверная фаза до первого байта, не звук в наушниках",
+        )
+
+    stream = aggregates["stream"]
+    split = playback.warm_cold(records)
+    if stream.count == 0:
+        resolve_check = _unknown(
+            "playback.resolve",
+            "нет измерений резолва",
+            source="data/monitoring/perf.jsonl",
+            now=now,
+        )
+    else:
+        pieces = []
+        for name, label in (("warm", "warm"), ("cold", "cold")):
+            bucket = split.get(name) or {}
+            if bucket.get("count"):
+                pieces.append(f"{label} {bucket['avg']:.0f} мс ({bucket['count']})")
+        if not pieces:
+            pieces.append(f"{stream.count} изм.")
+        resolve_check = CheckResult(
+            "playback.resolve",
+            Status.PASS if stream.fail == 0 else Status.WARNING,
+            ", ".join(pieces),
+            source="data/monitoring/perf.jsonl",
+            measured_at=stream.last_ts or now,
+            detail="warm = ссылка из кэша резолвера, cold = новый резолв через yt-dlp",
+        )
+
+    canary = aggregates["canary"]
+    streak = playback.canary_fail_streak(records)
+    if canary.count == 0:
+        canary_check = _unknown(
+            "playback.canary",
+            "canary ещё не записывал результаты",
+            source="data/monitoring/perf.jsonl",
+            now=now,
+        )
+    else:
+        if streak >= config.canary_fail_streak:
+            canary_status = Status.FAIL
+        elif streak:
+            canary_status = Status.WARNING
+        else:
+            canary_status = Status.PASS
+        pieces = [f"{canary.count} изм."]
+        if canary.avg is not None:
+            pieces.append(f"avg {canary.avg:.0f} мс")
+        pieces.append(f"подряд ошибок: {streak}")
+        canary_check = CheckResult(
+            "playback.canary",
+            canary_status,
+            ", ".join(pieces),
+            source="data/monitoring/perf.jsonl",
+            measured_at=canary.last_ts or now,
+        )
+
+    summary_status = _combine([audio_check, resolve_check, canary_check])
+    summary = CheckResult(
+        "playback.summary",
+        summary_status,
+        last_check.value or "нет данных",
+        source="data/monitoring/perf.jsonl",
+        measured_at=last_check.measured_at,
+    )
+
+    timestamps = [record["_ts"] for record in records if record.get("_ts") is not None]
+    if timestamps:
+        history = (now - min(timestamps)).total_seconds()
+        stats_check = CheckResult(
+            "playback.stats",
+            Status.PASS,
+            f"история {host.human_duration(history)}, событий {len(records)}",
+            source="data/monitoring/perf.jsonl",
+            measured_at=now,
+        )
+    else:
+        stats_check = _unknown(
+            "playback.stats",
+            "история пуста",
+            source="data/monitoring/perf.jsonl",
+            now=now,
+        )
+
+    return [summary, last_check, audio_check, resolve_check, canary_check, stats_check], summary
+
+
 async def build_report(
     *,
     client: Any = None,
@@ -865,13 +1071,8 @@ async def build_report(
         TTL_UPDATES,
         lambda: _updates_checks(cfg, reference),
     )
+    playback_checks, _playback_summary = await _playback_checks(cfg, reference, store)
 
-    playback = _unknown(
-        "playback.last",
-        "раздел появится после Phase 2",
-        source="events.jsonl",
-        now=reference,
-    )
     tests = _unknown(
         "tests.last", "не запускались: в отчёте только ручной/CI прогон", source="CI", now=reference
     )
@@ -883,7 +1084,7 @@ async def build_report(
         Section("server", "🖥 Сервер и ресурсы", server_checks),
         Section("database", "🗄 База и хранилище", database_checks),
         Section("music", "🎵 Музыка", music_checks),
-        Section("playback", "⏱ Играет", [playback]),
+        Section("playback", "🎵 Производительность", playback_checks),
         Section("errors", "📋 Ошибки", error_checks),
         Section("updates", "📦 Обновление", update_checks),
         Section("tests", "🧪 Автотесты", [tests]),
