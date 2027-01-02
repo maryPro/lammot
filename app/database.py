@@ -30,10 +30,22 @@ from __future__ import annotations
 import os
 import secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+)
 
 import aiosqlite
+
+from app.monitoring.perf_stats import CATEGORY_ORDER
 
 DEFAULT_DATABASE_PATH = "./lammot.db"
 
@@ -145,6 +157,59 @@ CREATE TABLE IF NOT EXISTS track_resolution (
     video_id TEXT NOT NULL,
     resolved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Curated catalog for the manual five-track launch test.  No personal data:
+-- it holds YouTube ids and the categories the owner prepared in advance.
+CREATE TABLE IF NOT EXISTS perf_catalog (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_id TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    language TEXT NOT NULL,
+    category TEXT NOT NULL,
+    duration_seconds INTEGER NOT NULL,
+    available INTEGER NOT NULL DEFAULT 1,
+    used_at TIMESTAMP,
+    added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_perf_catalog_pick
+    ON perf_catalog(category, used_at, available);
+
+CREATE TABLE IF NOT EXISTS perf_runs (
+    id TEXT PRIMARY KEY,
+    started_at TIMESTAMP NOT NULL,
+    finished_at TIMESTAMP,
+    status TEXT NOT NULL,
+    cold_status TEXT NOT NULL DEFAULT 'unknown',
+    mean_ms REAL,
+    median_ms REAL,
+    min_ms REAL,
+    max_ms REAL,
+    success_count INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0,
+    attempted_count INTEGER NOT NULL DEFAULT 0,
+    notes TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_perf_runs_finished ON perf_runs(finished_at);
+
+CREATE TABLE IF NOT EXISTS perf_run_tracks (
+    run_id TEXT NOT NULL REFERENCES perf_runs(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    video_id TEXT NOT NULL,
+    title TEXT,
+    language TEXT,
+    category TEXT,
+    duration_seconds INTEGER,
+    t_resolve_ms REAL,
+    t_handoff_ms REAL,
+    t_playing_ms REAL,
+    total_ms REAL,
+    ok INTEGER NOT NULL DEFAULT 0,
+    cache_status TEXT NOT NULL DEFAULT 'unknown',
+    error TEXT,
+    PRIMARY KEY (run_id, position)
+);
+CREATE INDEX IF NOT EXISTS idx_perf_run_tracks_run
+    ON perf_run_tracks(run_id, position);
 """
 
 
@@ -722,3 +787,213 @@ async def delete_user_data(telegram_user_id: int) -> bool:
         existed = cur.rowcount > 0
         await cur.close()
     return existed
+
+
+# ---------------------------------------------------------------------------
+# Performance test: curated catalog, runs and per-track results
+# ---------------------------------------------------------------------------
+PERF_FINISHED_STATUSES = ("completed", "incomplete", "failed")
+
+
+async def perf_seed_catalog(entries: Iterable[Mapping[str, Any]]) -> int:
+    """
+    Insert catalog entries that are not there yet; existing rows are untouched.
+
+    Idempotent on purpose: the seed file is loaded on every start, and a manual
+    ``used_at`` must survive a redeploy.
+    """
+    inserted = 0
+    async with _transaction() as db:
+        for entry in entries:
+            cur = await db.execute(
+                "INSERT INTO perf_catalog "
+                "(video_id, title, language, category, duration_seconds, available) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(video_id) DO NOTHING",
+                (
+                    entry["video_id"],
+                    entry["title"],
+                    entry["language"],
+                    entry["category"],
+                    int(entry["duration_seconds"]),
+                    int(entry.get("available", 1)),
+                ),
+            )
+            inserted += max(0, cur.rowcount)
+            await cur.close()
+    return inserted
+
+
+async def perf_pick_tracks(categories: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+    """One unused, available track per category, oldest first."""
+    order = tuple(categories) if categories is not None else CATEGORY_ORDER
+    picked: List[Dict[str, Any]] = []
+    async with _connect() as db:
+        for category in order:
+            row = await _fetchone(
+                db,
+                "SELECT id, video_id, title, language, category, duration_seconds, "
+                "available, used_at "
+                "FROM perf_catalog "
+                "WHERE category = ? AND available = 1 AND used_at IS NULL "
+                "ORDER BY id LIMIT 1",
+                (category,),
+            )
+            if row is not None:
+                picked.append(row)
+    return picked
+
+
+async def perf_mark_used(video_ids: Sequence[str], used_at: str) -> None:
+    """Mark tracks as used as soon as an attempt starts, so a crash cannot reuse them."""
+    ids = [str(video_id) for video_id in video_ids if video_id]
+    if not ids:
+        return
+    placeholders = ",".join("?" for _ in ids)
+    async with _transaction() as db:
+        await db.execute(
+            f"UPDATE perf_catalog SET used_at = ? WHERE video_id IN ({placeholders})",
+            (used_at, *ids),
+        )
+
+
+async def perf_catalog_counts() -> Dict[str, Any]:
+    async with _connect() as db:
+        rows = await _fetchall(
+            db,
+            "SELECT category, COUNT(*) AS total, "
+            "SUM(CASE WHEN used_at IS NULL AND available = 1 THEN 1 ELSE 0 END) AS unused "
+            "FROM perf_catalog GROUP BY category",
+            (),
+        )
+    unused = {category: 0 for category in CATEGORY_ORDER}
+    total = 0
+    for row in rows:
+        category = str(row["category"])
+        if category in unused:
+            unused[category] = int(row["unused"] or 0)
+        total += int(row["total"] or 0)
+    return {"unused": unused, "unused_total": sum(unused.values()), "total": total}
+
+
+async def perf_create_run(run_id: str, started_at: str) -> None:
+    async with _transaction() as db:
+        await db.execute(
+            "INSERT INTO perf_runs (id, started_at, status, cold_status) "
+            "VALUES (?, ?, 'running', 'unknown')",
+            (run_id, started_at),
+        )
+
+
+async def perf_add_run_track(run_id: str, row: Mapping[str, Any]) -> None:
+    async with _transaction() as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO perf_run_tracks "
+            "(run_id, position, video_id, title, language, category, duration_seconds, "
+            " t_resolve_ms, t_handoff_ms, t_playing_ms, total_ms, ok, cache_status, error) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                int(row.get("position") or 0),
+                str(row.get("video_id") or ""),
+                row.get("title"),
+                row.get("language"),
+                row.get("category"),
+                row.get("duration_seconds"),
+                row.get("t_resolve_ms"),
+                row.get("t_handoff_ms"),
+                row.get("t_playing_ms"),
+                row.get("total_ms"),
+                1 if row.get("ok") else 0,
+                str(row.get("cache_status") or "unknown"),
+                row.get("error"),
+            ),
+        )
+
+
+async def perf_finish_run(
+    run_id: str,
+    summary: Mapping[str, Any],
+    *,
+    status: str,
+    notes: str,
+    finished_at: str,
+) -> None:
+    async with _transaction() as db:
+        await db.execute(
+            "UPDATE perf_runs SET finished_at = ?, status = ?, cold_status = ?, "
+            "mean_ms = ?, median_ms = ?, min_ms = ?, max_ms = ?, "
+            "success_count = ?, fail_count = ?, attempted_count = ?, notes = ? "
+            "WHERE id = ?",
+            (
+                finished_at,
+                status,
+                str(summary.get("cold_status") or "unknown"),
+                summary.get("mean_ms"),
+                summary.get("median_ms"),
+                summary.get("min_ms"),
+                summary.get("max_ms"),
+                int(summary.get("success_count") or 0),
+                int(summary.get("fail_count") or 0),
+                int(summary.get("attempted_count") or 0),
+                notes,
+                run_id,
+            ),
+        )
+
+
+async def perf_get_run(run_id: str) -> Optional[Dict[str, Any]]:
+    async with _connect() as db:
+        run = await _fetchone(db, "SELECT * FROM perf_runs WHERE id = ?", (run_id,))
+        if run is None:
+            return None
+        tracks = await _fetchall(
+            db,
+            "SELECT * FROM perf_run_tracks WHERE run_id = ? ORDER BY position",
+            (run_id,),
+        )
+    run["tracks"] = tracks
+    return run
+
+
+async def perf_last_completed_run() -> Optional[Dict[str, Any]]:
+    """The newest run that actually produced a report (running/aborted excluded)."""
+    placeholders = ",".join("?" for _ in PERF_FINISHED_STATUSES)
+    async with _connect() as db:
+        row = await _fetchone(
+            db,
+            f"SELECT id FROM perf_runs WHERE status IN ({placeholders}) "
+            "ORDER BY finished_at DESC, rowid DESC LIMIT 1",
+            PERF_FINISHED_STATUSES,
+        )
+    return await perf_get_run(row["id"]) if row else None
+
+
+async def perf_previous_run(run_id: str) -> Optional[Dict[str, Any]]:
+    """The finished run right before ``run_id`` in insertion order."""
+    placeholders = ",".join("?" for _ in PERF_FINISHED_STATUSES)
+    async with _connect() as db:
+        row = await _fetchone(
+            db,
+            f"SELECT id FROM perf_runs WHERE id != ? AND status IN ({placeholders}) "
+            "AND rowid < (SELECT rowid FROM perf_runs WHERE id = ?) "
+            "ORDER BY rowid DESC LIMIT 1",
+            (run_id, *PERF_FINISHED_STATUSES, run_id),
+        )
+    return await perf_get_run(row["id"]) if row else None
+
+
+async def perf_abort_stale_runs(now: Optional[str] = None) -> int:
+    """Close runs left in 'running' by a crash or restart; returns how many."""
+    finished_at = now or datetime.now(timezone.utc).isoformat()
+    async with _transaction() as db:
+        cur = await db.execute(
+            "UPDATE perf_runs SET status = 'aborted', "
+            "finished_at = COALESCE(finished_at, ?), "
+            "notes = COALESCE(notes, '') || ? "
+            "WHERE status = 'running'",
+            (finished_at, "прервано перезапуском"),
+        )
+        aborted = max(0, cur.rowcount)
+        await cur.close()
+    return aborted

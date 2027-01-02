@@ -42,6 +42,9 @@ from app.monitoring import errors as monitoring_errors
 from app.monitoring import alerts as monitoring_alerts
 from app.monitoring import handlers as monitoring_handlers
 from app.monitoring import health as monitoring_health
+from app.monitoring import perf_catalog as monitoring_perf_catalog
+from app.monitoring import perf_client as monitoring_perf_client
+from app.monitoring import perf_test as monitoring_perf_test
 from app.monitoring import permissions as monitoring_permissions
 from app.monitoring import playback as monitoring_playback
 from app.monitoring import status as monitoring_status
@@ -138,6 +141,15 @@ SEARCH_PREFETCH_SETTLE_SECONDS = min(2.0, max(0.0, _env_float(
 SEARCH_PREFETCH_DEDUPE_SECONDS = min(5.0, max(0.0, _env_float(
     "SEARCH_PREFETCH_DEDUPE_SECONDS", 1.0
 )))
+
+# Manual five-track launch test.  The browser lives in the perf-browser
+# sidecar; when PERF_BROWSER_URL is empty the button says the environment is
+# unavailable and the rest of the bot keeps working.
+PERF_BROWSER_URL = os.getenv("PERF_BROWSER_URL", "").strip().rstrip("/")
+PERF_APP_INTERNAL_URL = (
+    os.getenv("PERF_APP_INTERNAL_URL", "http://app:8000").strip().rstrip("/")
+)
+PERF_AUDIO_TOKEN_TTL = max(60, _env_int("PERF_AUDIO_TOKEN_TTL", 300))
 
 
 # Alert only on meaningful transitions, never once per failed track.
@@ -256,6 +268,33 @@ def _owner_tg_id() -> Optional[int]:
     """First configured owner id; OWNER_TG_IDS is the list, OWNER_TG_ID legacy."""
     owners = sorted(monitoring_permissions.allowed_ids())
     return owners[0] if owners else None
+
+
+def _perf_audio_url(video_id: str, fmt: str) -> str:
+    """Short-lived /audio link the sidecar's browser plays (never logged)."""
+    user_id = _owner_tg_id() or 0
+    token = auth.sign_audio_token(
+        AUDIO_KEY, video_id, fmt, user_id, PERF_AUDIO_TOKEN_TTL
+    )
+    return f"{PERF_APP_INTERNAL_URL}/audio/{video_id}?t={token}"
+
+
+_perf_client: Optional[monitoring_perf_client.PerfClient] = None
+
+
+def _get_perf_client() -> monitoring_perf_client.PerfClient:
+    global _perf_client
+    if _perf_client is None:
+        _perf_client = monitoring_perf_client.PerfClient(
+            PERF_BROWSER_URL,
+            PERF_APP_INTERNAL_URL,
+            timeout_seconds=max(5.0, _env_float("PERF_BROWSER_TIMEOUT_SECONDS", 50.0)),
+        )
+    return _perf_client
+
+
+async def _perf_measure(audio_url: str, timeout_ms: int):
+    return await _get_perf_client().measure(audio_url, timeout_ms=timeout_ms)
 
 
 def _canary_video_ids() -> List[str]:
@@ -434,9 +473,33 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         http_getter=_get_http,
         bot_token=BOT_TOKEN,
         config=monitor_config,
-        canary_runner=_run_canary_once,
     )
     await database.init_db()
+
+    entries, problems = monitoring_perf_catalog.load_seed()
+    if problems:
+        logger.warning("Perf catalog: %d записей отклонено (%s)", len(problems), problems[0])
+    if entries:
+        inserted = await database.perf_seed_catalog(entries)
+        if inserted:
+            logger.info("Perf catalog: %d новых композиций", inserted)
+
+    monitoring_perf_test.configure(
+        pick_tracks=lambda: database.perf_pick_tracks(),
+        mark_used=lambda video_ids, used_at: database.perf_mark_used(video_ids, used_at),
+        create_run=lambda run_id, started_at: database.perf_create_run(run_id, started_at),
+        add_track=lambda run_id, row: database.perf_add_run_track(run_id, row),
+        finish_run=lambda run_id, summary, **kwargs: database.perf_finish_run(
+            run_id, summary, **kwargs
+        ),
+        last_run=lambda: database.perf_last_completed_run(),
+        previous_run=lambda run_id: database.perf_previous_run(run_id),
+        measure=_perf_measure if PERF_BROWSER_URL else None,
+        sign_url=_perf_audio_url,
+    )
+    aborted = await monitoring_perf_test.recover()
+    if aborted:
+        logger.warning("Perf test: %d прерванных прогонов закрыто", aborted)
 
     if PUBLIC_URL:
         try:
@@ -477,6 +540,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await monitoring_perf_test.shutdown()
         if _search_prefetcher is not None:
             await _search_prefetcher.stop()
             _search_prefetcher = None

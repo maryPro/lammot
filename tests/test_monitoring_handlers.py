@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 
-from app.monitoring import handlers
+from app.monitoring import handlers, perf_test
 from app.monitoring.status import MonitoringConfig
 from app.monitoring.types import CheckResult, Report, Section, Status
 
@@ -22,6 +22,7 @@ def _configure(monkeypatch, tmp_path):
         return {"message_id": 10}
 
     monkeypatch.setattr(handlers.bot, "call", fake_call)
+    perf_test.reset()
 
     async def factory():
         return _report()
@@ -205,7 +206,18 @@ def _perf_report():
     )
 
 
-async def test_perf_callback_renders_the_real_section(monkeypatch, tmp_path):
+async def test_perf_callback_renders_the_new_screen(monkeypatch, tmp_path):
+    calls = _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("OWNER_TG_IDS", "42")
+
+    assert await handlers.handle(_callback("st:perf")) is True
+    edit = next(payload for method, payload in calls if method == "editMessageText")
+    assert "ПРОИЗВОДИТЕЛЬНОСТЬ" in edit["text"]
+    assert "Проверок ещё не было" in edit["text"]
+    assert "появится после Phase 2" not in edit["text"]
+
+
+async def test_perf_technical_details_are_behind_a_button(monkeypatch, tmp_path):
     calls = _configure(monkeypatch, tmp_path)
     monkeypatch.setenv("OWNER_TG_IDS", "42")
 
@@ -214,34 +226,17 @@ async def test_perf_callback_renders_the_real_section(monkeypatch, tmp_path):
 
     handlers._runtime.report_factory = factory
 
-    assert await handlers.handle(_callback("st:perf")) is True
+    assert await handlers.handle(_callback("st:perftech")) is True
     edit = next(payload for method, payload in calls if method == "editMessageText")
-    assert "Производительность" in edit["text"]
-    assert "появится после Phase 2" not in edit["text"]
     assert "первый байт" in edit["text"]
 
 
-async def test_perf_run_is_throttled(monkeypatch, tmp_path):
-    calls = _configure(monkeypatch, tmp_path)
-    monkeypatch.setenv("OWNER_TG_IDS", "42")
-    runs = []
-
-    async def runner():
-        runs.append(1)
-
-    handlers._runtime.canary_runner = runner
-    handlers._runtime.config.perf_min_interval = 3600
-
-    assert await handlers.handle(_callback("st:perfrun")) is True
-    assert await handlers.handle(_callback("st:perfrun")) is True
-
-    assert len(runs) == 1
-
-
-async def test_perf_run_without_runner_answers(monkeypatch, tmp_path):
+async def test_perf_run_without_environment_is_explained(monkeypatch, tmp_path):
     calls = _configure(monkeypatch, tmp_path)
     monkeypatch.setenv("OWNER_TG_IDS", "42")
 
     assert await handlers.handle(_callback("st:perfrun")) is True
     answers = [payload for method, payload in calls if method == "answerCallbackQuery"]
     assert answers
+    edit = next(payload for method, payload in calls if method == "editMessageText")
+    assert "недоступна" in edit["text"].lower()

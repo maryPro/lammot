@@ -1,0 +1,396 @@
+{
+  "_comment": "Каталог тестовых композиций для ручной проверки скорости запуска. Заполнен deploy/seed-perf-catalog.py и проверен владельцем. Формат записи: video_id (11 символов), title, language, category (en_2_3 | ru_3_4 | zh_4_5 | other_5_6 | long_7_8), duration_seconds, available (1/0).",
+  "tracks": [
+    {
+      "video_id": "kIft-LUHHVA",
+      "title": "Sabrina Carpenter — Espresso",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 176,
+      "available": 1
+    },
+    {
+      "video_id": "XfEMj-z3TtA",
+      "title": "The Kid LAROI — STAY",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 142,
+      "available": 1
+    },
+    {
+      "video_id": "r7Rn4ryE_w8",
+      "title": "Post Malone — Sunflower (Spider-Man: Into the Spider-Verse)",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 159,
+      "available": 1
+    },
+    {
+      "video_id": "Xwy-3aI435o",
+      "title": "Creedence Clearwater Revival — Have You Ever Seen The Rain",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 161,
+      "available": 1
+    },
+    {
+      "video_id": "HJstyRBLqBQ",
+      "title": "She & Him — I Thought I Saw Your Face Today",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 171,
+      "available": 1
+    },
+    {
+      "video_id": "AOz9V0NhJe8",
+      "title": "Gracie Abrams — That’s So True",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 167,
+      "available": 1
+    },
+    {
+      "video_id": "dauqJKm5AL0",
+      "title": "t.A.T.u. — Я сошла с ума",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 210,
+      "available": 1
+    },
+    {
+      "video_id": "ZrigBDgoodU",
+      "title": "ВИА Гра feat. Вахтанг — У меня появился другой",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 215,
+      "available": 1
+    },
+    {
+      "video_id": "u779AePrzhw",
+      "title": "Dabro — Юность",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 220,
+      "available": 1
+    },
+    {
+      "video_id": "so_9FV69hIY",
+      "title": "Блестящие — Восточные сказки",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 206,
+      "available": 1
+    },
+    {
+      "video_id": "eSIAilxDBC0",
+      "title": "Флит — Малиновое небо 2026",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 187,
+      "available": 1
+    },
+    {
+      "video_id": "YfmoRvLg0hw",
+      "title": "Оксана Почепа (Акула) — Позвони",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 217,
+      "available": 1
+    },
+    {
+      "video_id": "3yaab2_EEHM",
+      "title": "AiScReam — 愛♡スクリ～ム！ - AI SCREAM!",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 263,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "tc4k170HmCY",
+      "title": "马也Crabbit — 海屿你",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 296,
+      "available": 1
+    },
+    {
+      "video_id": "2YDIdpC4agk",
+      "title": "Ailee — Good bye my love",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 257,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "uEzMuh7cKf0",
+      "title": "等什么君 — 辞九门回忆",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 240,
+      "available": 1
+    },
+    {
+      "video_id": "b-eKsbzMr6Q",
+      "title": "en — 嚣张",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 254,
+      "available": 1
+    },
+    {
+      "video_id": "w8IbS9tUPAI",
+      "title": "汪苏泷 — 如果爱忘了 (Live)",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 246,
+      "available": 1
+    },
+    {
+      "video_id": "h5tFCRLCf3A",
+      "title": "Ayaz Studio — French Oriental Pop - En Automne, Un Amoureux Fou ve Paris Sonbaharı (1)",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 349,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "lFa-_OIpo5g",
+      "title": "Ayaz Studio — French Pop - En Automne, Un Amoureux Fou (Chanson Émotionnelle) (2)",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 344,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "XtPdiHK0oCo",
+      "title": "Ayaz Studio — French Pop - En Automne, Un Amoureux Fou (Chanson Émotionnelle) (1)",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 320,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "ZhCD2jm3mPo",
+      "title": "Simone Vitullo — It Feels So Good (Extended Mix)",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 461,
+      "available": 1
+    },
+    {
+      "video_id": "liK4G3Q49V0",
+      "title": "Boney M. — Megamix (Extended Version)",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 421,
+      "available": 1
+    },
+    {
+      "video_id": "29cLyPLbkoo",
+      "title": "Dezko — Ascend (Extended Mix)",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 432,
+      "available": 1
+    },
+    {
+      "video_id": "OAC4ItP0xWM",
+      "title": "Lipps Inc. — Funkytown",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 471,
+      "available": 1
+    },
+    {
+      "video_id": "zRcUZctWY-E",
+      "title": "Grandmaster Flash & The Furious Five — The Message (Extended Version)",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 431,
+      "available": 1
+    },
+    {
+      "video_id": "NMRhx71bGo4",
+      "title": "Tame Impala — Let It Happen",
+      "language": "other",
+      "category": "long_7_8",
+      "duration_seconds": 468,
+      "available": 1
+    },
+    {
+      "video_id": "nt4_p9Pz0RI",
+      "title": "Wallows — Are You Bored Yet? (feat. Clairo)",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 178,
+      "available": 1
+    },
+    {
+      "video_id": "6FewJvQDTmA",
+      "title": "Prateek Kuhad — Co2",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 164,
+      "available": 1
+    },
+    {
+      "video_id": "znvky0Uq8qc",
+      "title": "Stephen Sanchez — Until I Found You",
+      "language": "en",
+      "category": "en_2_3",
+      "duration_seconds": 177,
+      "available": 1
+    },
+    {
+      "video_id": "1QWB1OFpcMo",
+      "title": "Дима Билан — Я твой номер один",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 190,
+      "available": 1
+    },
+    {
+      "video_id": "mzsqGIj20mo",
+      "title": "Грибы — Тает лёд",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 210,
+      "available": 1
+    },
+    {
+      "video_id": "gmJrx0ncpSc",
+      "title": "NILETTO — Любимка",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 220,
+      "available": 1
+    },
+    {
+      "video_id": "pGShat2_Ebk",
+      "title": "Rauf & Faik — Detstvo",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 189,
+      "available": 1
+    },
+    {
+      "video_id": "7rCThRJouCk",
+      "title": "просто Лера — Мне 20",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 193,
+      "available": 1
+    },
+    {
+      "video_id": "o21YLdIvlUs",
+      "title": "Сплин — Выхода нет",
+      "language": "ru",
+      "category": "ru_3_4",
+      "duration_seconds": 228,
+      "available": 1
+    },
+    {
+      "video_id": "2ydSV-otpjQ",
+      "title": "Ronghao Li — 恋人 - Lovers",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 276,
+      "available": 1
+    },
+    {
+      "video_id": "8g8_kOBPu4A",
+      "title": "G.E.M. — FIND YOU",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 257,
+      "available": 1
+    },
+    {
+      "video_id": "D7EvTZ24dfk",
+      "title": "五月天 — 任性 (電視劇《難哄》主題曲)",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 265,
+      "available": 1
+    },
+    {
+      "video_id": "arjlmsVTPJw",
+      "title": "iT-jo. — No One Here but Me (The Complete Original Version) (feat. H$UN HUi)",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 243,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "r7zTKRonHXM",
+      "title": "The Chainsmokers — Closer (feat. Halsey)",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 246,
+      "available": 0,
+      "_reason": "не соответствует категории (язык/стоковая музыка)"
+    },
+    {
+      "video_id": "xh1m2lyKlJc",
+      "title": "Beyond — 喜歡妳",
+      "language": "zh",
+      "category": "zh_4_5",
+      "duration_seconds": 274,
+      "available": 1
+    },
+    {
+      "video_id": "O48gok_FLCg",
+      "title": "seven oops — オレンジ - Orange",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 351,
+      "available": 1
+    },
+    {
+      "video_id": "n89SKAymNfA",
+      "title": "RADWIMPS — Nandemonaiya - movie ver.",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 345,
+      "available": 1
+    },
+    {
+      "video_id": "fRp7jwu5AL4",
+      "title": "•Babymetal FOREVER• ‎  — BABYMETAL - RATATATA // Live at The O2 Arena | 2025",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 354,
+      "available": 1
+    },
+    {
+      "video_id": "8WyfVoFM9As",
+      "title": "ABBA — Chiquitita",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 327,
+      "available": 1
+    },
+    {
+      "video_id": "ahNxpbBosaw",
+      "title": "Adriano Celentano — Ja Tebia Liubliu",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 331,
+      "available": 1
+    },
+    {
+      "video_id": "bfl76Sr-Rsk",
+      "title": "Edward Maya — Stereo Love (Remastered Version)",
+      "language": "other",
+      "category": "other_5_6",
+      "duration_seconds": 322,
+      "available": 1
+    }
+  ]
+}
