@@ -190,4 +190,12 @@ PY
 
 # Keep a week of samples; the app only reads the last 24 hours.
 find "$OPS_DIR" -name 'ops-*.jsonl' -mtime +7 -delete 2>/dev/null || true
+
+# Watchdog: when the healthcheck has been non-healthy for three samples in a
+# row, send one owner message through the Bot API. Auto-restart is off by
+# default: a silent restart hides the cause. The module is stdlib-only and
+# reads BOT_TOKEN from .env without logging it.
+if [ "${WATCHDOG_ENABLED:-1}" = "1" ]; then
+  python3 -m app.monitoring.watchdog "$PWD" >/dev/null 2>&1 || true
+fi
 exit 0

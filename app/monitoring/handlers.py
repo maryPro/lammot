@@ -33,7 +33,7 @@ _CALLBACK_PREFIX = "st:"
 _REFRESH_THROTTLE_SECONDS = 5.0
 _RETRY_AFTER_RE = re.compile(r"retry after (\d+)", re.I)
 _MAX_RETRY_SECONDS = 10
-_CALLBACKS = {"st:refresh", "st:perf", "st:db", "st:err", "st:upd", "st:srv"}
+_CALLBACKS = {"st:refresh", "st:perf", "st:perfrun", "st:db", "st:err", "st:upd", "st:srv"}
 
 
 @dataclass
@@ -42,10 +42,12 @@ class Runtime:
     bot_token: str
     config: status.MonitoringConfig
     report_factory: Optional[Callable[[], Awaitable[Report]]] = None
+    canary_runner: Optional[Callable[[], Awaitable[Any]]] = None
 
 
 _runtime: Optional[Runtime] = None
 _last_refresh: Dict[int, float] = {}
+_last_perf_run: Optional[float] = None
 
 
 def configure(
@@ -54,22 +56,26 @@ def configure(
     bot_token: str,
     config: status.MonitoringConfig,
     report_factory: Optional[Callable[[], Awaitable[Report]]] = None,
+    canary_runner: Optional[Callable[[], Awaitable[Any]]] = None,
 ) -> Runtime:
-    global _runtime
+    global _runtime, _last_perf_run
     _runtime = Runtime(
         http_getter=http_getter,
         bot_token=bot_token,
         config=config,
         report_factory=report_factory,
+        canary_runner=canary_runner,
     )
     _last_refresh.clear()
+    _last_perf_run = None
     return _runtime
 
 
 def reset() -> None:
-    global _runtime
+    global _runtime, _last_perf_run
     _runtime = None
     _last_refresh.clear()
+    _last_perf_run = None
 
 
 def _call(method: str, payload: Dict[str, Any]) -> Awaitable[Any]:
@@ -216,15 +222,11 @@ async def _handle_callback(callback: Dict[str, Any]) -> bool:
             return True
         _last_refresh[sender_id] = now
 
-    await _answer(callback, None)
-
-    if data == "st:perf":
-        await _edit_set(
-            callback,
-            formatter.render_playback_placeholder(),
-            formatter.back_keyboard(),
-        )
+    if data == "st:perfrun":
+        await _handle_perf_run(callback)
         return True
+
+    await _answer(callback, None)
 
     report = await _build_report()
     if report is None:
@@ -238,6 +240,9 @@ async def _handle_callback(callback: Dict[str, Any]) -> bool:
     if data == "st:refresh":
         text = formatter.render_main(report, tz=_tz())
         keyboard = formatter.main_keyboard()
+    elif data == "st:perf":
+        text = formatter.render_playback(report, tz=_tz())
+        keyboard = formatter.perf_keyboard()
     elif data == "st:db":
         section = report.section("database")
         text = formatter.render_section(
@@ -277,6 +282,40 @@ async def _handle_callback(callback: Dict[str, Any]) -> bool:
 
     await _edit_set(callback, text, keyboard)
     return True
+
+
+async def _handle_perf_run(callback: Dict[str, Any]) -> None:
+    global _last_perf_run
+    runtime = _runtime
+    runner = runtime.canary_runner if runtime is not None else None
+    if runtime is None or runner is None:
+        await _answer(callback, "Ручная проверка недоступна")
+        return
+
+    now = time.monotonic()
+    if _last_perf_run is not None and now - _last_perf_run < runtime.config.perf_min_interval:
+        await _answer(callback, "Не чаще раза в час")
+        return
+    _last_perf_run = now
+
+    await _answer(callback, "Проверка запущена")
+    try:
+        await runner()
+    except Exception:  # noqa: BLE001 - a manual probe must not break the handler
+        logger.warning("monitoring manual canary failed")
+    status.invalidate_playback(runtime.config)
+
+    report = await _build_report()
+    if report is None:
+        await _edit_set(
+            callback,
+            "⚪ Не удалось собрать отчёт: проверки не выполнены.",
+            formatter.perf_keyboard(),
+        )
+        return
+    await _edit_set(
+        callback, formatter.render_playback(report, tz=_tz()), formatter.perf_keyboard()
+    )
 
 
 def _page_from(data: str) -> int:

@@ -274,10 +274,23 @@ def errors_keyboard(
     return {"inline_keyboard": rows}
 
 
-def render_playback_placeholder() -> str:
-    return (
-        "<b>🎵 Производительность</b>\n\n"
-        "Раздел появится после Phase 2: тайминги резолва, CDN и первого байта "
-        "из существующих логов, cold/warm start и история за 7 дней.\n\n"
-        "Сейчас доступны: главный экран, сервер, база, ошибки и обновление."
+def render_playback(report: Report, tz: Optional[str] = None) -> str:
+    """The performance section: server-side timings, not audio in headphones."""
+    section = report.section("playback")
+    checks = section.checks if section else []
+    text = render_section("🎵 Производительность", checks, tz=tz)
+    note = (
+        "\n\n<i>Это серверные фазы: резолв ссылки, ответ CDN и первый байт на клиент. "
+        "Факт слышимости в наушниках здесь не измеряется.</i>"
     )
+    return text + note
+
+
+def perf_keyboard() -> Dict[str, Any]:
+    return {
+        "inline_keyboard": [
+            [{"text": "▶️ Проверить сейчас", "callback_data": "st:perfrun"}],
+            [{"text": "⬅️ Назад", "callback_data": "st:refresh"}],
+        ]
+    }
+

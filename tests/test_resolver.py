@@ -1275,3 +1275,23 @@ class TestPrefetchExtractionPolicy:
             release.join()
 
         assert url == _FAKE_URL_251
+
+
+# ---------------------------------------------------------------------------
+# Tests: cache visibility for monitoring
+# ---------------------------------------------------------------------------
+
+class TestCacheVisibility:
+    """The monitoring layer needs to label a resolve as warm or cold."""
+
+    def test_has_cached_stream_is_false_before_resolve(self):
+        assert resolver.has_cached_stream("dQw4w9WgXcQ") is False
+
+    def test_has_cached_stream_is_true_after_resolve(self):
+        mock_ydl = _make_ydl_mock(_FORMATS_BOTH)
+
+        with patch("app.resolver.yt_dlp.YoutubeDL", return_value=mock_ydl):
+            get_stream_url("dQw4w9WgXcQ")
+
+        assert resolver.has_cached_stream("dQw4w9WgXcQ") is True
+        assert resolver.has_cached_stream("dQw4w9WgXcQ", "aac") is False

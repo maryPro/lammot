@@ -645,6 +645,22 @@ answers 200 immediately. Only ids in `OWNER_TG_IDS` (or the legacy
 - `errors.py` — a logging handler appends WARNING+ records to
   `data/monitoring/errors.jsonl`; entries are grouped by
   `(logger, category, normalized text)` with a stable `E-xxxxxxxx` id.
+- `playback.py` — the existing timing logs in `app/main.py` (`api_stream`,
+  `audio_relay`, `cdn_warm`, canary) also call `record_event`, which appends to
+  `data/monitoring/perf.jsonl` (5 MB × 3). The module aggregates count/ok/fail/
+  timeout, avg, median, p95 (only with ≥ 20 samples) and max over a 7-day
+  window, and splits `resolve_ms` into warm (`cache=hit`) and cold
+  (`cache=miss`). These are server phases; the report says so explicitly.
+- `alerts.py` — rules for disk, database size, container restarts, failed
+  deploy and a canary failure streak, with state in
+  `data/monitoring/alerts.json` (per-rule `last_sent`, `count`, `active`).
+  A cooldown (`MONITOR_ALERT_COOLDOWN`, default 3600 s) turns a repeating
+  problem into one message, and a recovery is sent once. Resolver transitions
+  stay in `_alert_on_transition`; the alert loop excludes those keys.
+- `watchdog.py` — stdlib-only host helper called by `deploy/ops-collector.sh`.
+  After three non-healthy samples in a row it sends one owner message through
+  the Bot API (token from `.env`, never logged). Auto-restart is intentionally
+  not implemented.
 
 **Honesty rules:** every check returns `PASS | WARNING | FAIL | UNKNOWN` behind
 an `asyncio.wait_for` timeout; an exception or missing data is `UNKNOWN`, never
@@ -659,6 +675,12 @@ a database check there could restart-loop the app while the WAL is locked.
 `/readyz` is separate and is not in the healthcheck. History is JSONL under
 `/data/monitoring` (rotated by size) instead of new SQLite tables, so the
 working database and its WAL are never touched.
+
+The `🎵 Производительность` section reads `perf.jsonl`; its manual
+`▶️ Проверить сейчас` button runs the existing canary path with
+`dedicated=True` and is throttled by `MONITOR_PERF_MIN_INTERVAL` (default
+3600 s), so it never takes a tap's resolve slot and never starts a second
+yt-dlp probe by itself.
 
 ---
 

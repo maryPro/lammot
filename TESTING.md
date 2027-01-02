@@ -305,6 +305,7 @@ webhook отвечает 200 сразу, тяжёлые проверки иду�
 | Хранилище | `os.statvfs(/data)`, размеры каталогов | свободное место, `cache/`, `backups/`, cookies, monitoring; «аудио не хранится» |
 | Музыка | состояние резолвера, canary, версия yt-dlp, `bgutil /ping` | `bot_check`/`degraded`, свежесть canary, PO-провайдер |
 | Ошибки | `data/monitoring/errors.jsonl` | WARNING+ из логов за 24 ч, группировка, `E-xxxxxxxx` |
+| Производительность | `data/monitoring/perf.jsonl` | резолв, CDN, первый байт, canary; warm/cold, avg/median/p95 за 7 дней |
 | Обновление | build args образа, `data/deploy.json` | commit в образе, дата/результат деплоя, ссылки commit/PR |
 
 Правила: проверка с таймаутом (`MONITOR_CHECK_TIMEOUT`, по умолчанию 2 с);
@@ -346,10 +347,37 @@ ssh lammot-vps 'ls -l /opt/lammot/data/ops | tail'
 
 1. С аккаунта владельца: `/status` → отчёт и кнопки; `🔄 Обновить` редактирует
    то же сообщение (не чаще раза в 5 с), `🗄 База`, `🖥 Сервер`, `📦 Обновление`,
-   `📋 Ошибки` открывают разделы, `🎵 Производительность` отвечает «после Phase 2».
+   `📋 Ошибки` открывают разделы, `🎵 Производительность` показывает тайминги и
+   кнопку `▶️ Проверить сейчас` (ручной canary не чаще `MONITOR_PERF_MIN_INTERVAL`,
+   по умолчанию раз в час).
 2. С чужого аккаунта: `/status` и нажатия кнопок молчат (бот не отвечает).
 3. Кнопка `📋 E-xxxxxxxx` копирует текст ошибки (ID, время, причина, влияние).
 4. `curl -fsS https://<DOMAIN>/readyz` → `{"ok": true, "db": "ok", ...}`.
+
+### Производительность и алерты
+
+`data/monitoring/perf.jsonl` пишет само приложение рядом с существующими
+тайминг-логами (`api_stream`, `audio_relay`, `cdn_warm`, canary); ротация
+5 МБ × 3. `warm` — ссылка из кэша резолвера, `cold` — новый резолв через
+yt-dlp; p95 показывается только при ≥ 20 измерениях, иначе «мало данных».
+
+`data/monitoring/alerts.json` хранит состояние правил (`last_sent`, `count`,
+`active`). Алерты: диск, размер БД (`MONITOR_DB_MAX_MB`), рестарт контейнера,
+неудачный деплой, серия провалов canary (`MONITOR_CANARY_FAIL_STREAK`).
+Повтор внутри `MONITOR_ALERT_COOLDOWN` молчит; восстановление приходит одним
+сообщением. Переходы резолвера по-прежнему шлёт `_alert_on_transition`, поэтому
+движок вызывается без `resolver.*`.
+
+Watchdog на хосте: `deploy/ops-collector.sh` после записи сэмпла вызывает
+`python3 -m app.monitoring.watchdog`; после трёх нездоровых сэмплов подряд
+владельцу уходит одно сообщение (токен из `.env`, не логируется). Авто-рестарта
+нет намеренно; `WATCHDOG_ENABLED=0` отключает проверку.
+
+```bash
+ssh lammot-vps 'tail -n 3 /opt/lammot/data/monitoring/perf.jsonl'
+ssh lammot-vps 'cat /opt/lammot/data/monitoring/alerts.json'
+ssh lammot-vps 'cat /opt/lammot/data/ops/.watchdog.json'
+```
 
 Ограничения: cold start и downtime — оценка по сэмплам 60 с (точность ±30 c);
 история `ops.jsonl` — 7 дней; `/status` не запускает yt-dlp и не делает новых
