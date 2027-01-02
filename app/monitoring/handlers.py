@@ -47,7 +47,7 @@ class Runtime:
 
 _runtime: Optional[Runtime] = None
 _last_refresh: Dict[int, float] = {}
-_last_perf_run: float = 0.0
+_last_perf_run: Optional[float] = None
 
 
 def configure(
@@ -67,7 +67,7 @@ def configure(
         canary_runner=canary_runner,
     )
     _last_refresh.clear()
-    _last_perf_run = 0.0
+    _last_perf_run = None
     return _runtime
 
 
@@ -75,7 +75,7 @@ def reset() -> None:
     global _runtime, _last_perf_run
     _runtime = None
     _last_refresh.clear()
-    _last_perf_run = 0.0
+    _last_perf_run = None
 
 
 def _call(method: str, payload: Dict[str, Any]) -> Awaitable[Any]:
@@ -293,7 +293,7 @@ async def _handle_perf_run(callback: Dict[str, Any]) -> None:
         return
 
     now = time.monotonic()
-    if now - _last_perf_run < runtime.config.perf_min_interval:
+    if _last_perf_run is not None and now - _last_perf_run < runtime.config.perf_min_interval:
         await _answer(callback, "Не чаще раза в час")
         return
     _last_perf_run = now
